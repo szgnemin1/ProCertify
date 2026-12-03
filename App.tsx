@@ -63,7 +63,7 @@ import {
   EyeOff
 } from 'lucide-react';
 import { jsPDF } from "jspdf";
-import { registerPdfFonts, hexToRgb, cleanSignatureToTransparentPng } from "./services/pdfHelper";
+import { registerPdfFonts, hexToRgb, cleanSignatureToTransparentPng, computeContainRect } from "./services/pdfHelper";
 import QRCode from 'qrcode';
 import JSZip from 'jszip';
 import { 
@@ -1574,7 +1574,8 @@ const App = () => {
   };
 
   const renderProjectToPDF = async (pdf: jsPDF, proj: CertificateProject, isFirstInDoc: boolean, activeValues: Record<string, string> = fillValues) => {
-        const hasCustomFont = await registerPdfFonts(pdf);
+        const loadedFonts = await registerPdfFonts(pdf);
+        const pxToPt = pdf.internal.scaleFactor || (96 / 72);
         const sides: Side[] = ['front', 'back'];
         const activeBackData = getActiveSideData(proj, 'back', true);
         const hasBack = activeBackData && (activeBackData.bgUrl || activeBackData.elements.length > 0);
@@ -1622,8 +1623,8 @@ const App = () => {
                 if (el.type === ElementType.CHOICE_BOX) {
                     const [r, g, b] = hexToRgb(el.color || '#000000');
                     pdf.setTextColor(r, g, b);
-                    if (hasCustomFont) pdf.setFont('CustomSans', 'bold');
-                    pdf.setFontSize((el.fontSize || 16) * 0.75);
+                    if (loadedFonts.sans) pdf.setFont('CustomSans', 'bold');
+                    pdf.setFontSize((el.fontSize || 16) * pxToPt);
 
                     const opt1 = el.options?.[0] || 'Evet';
                     const isOpt1 = content === opt1;
@@ -1637,7 +1638,7 @@ const App = () => {
                     continue;
                 }
 
-                // METİN ELEMANLARI (Seçilebilir gerçek vektörel metin)
+                // METİN ELEMANLARI (Seçilebilir gerçek vektörel metin - birebir px boyutunda)
                 if (el.type === ElementType.TEXT || el.type === ElementType.DROPDOWN || el.type === ElementType.COMPANY || el.type === ElementType.TCKN) {
                     let textToRender = content || '';
                     if (el.type === ElementType.TCKN) {
@@ -1648,13 +1649,18 @@ const App = () => {
                     const isBold = Number(el.fontWeight) >= 600 || el.fontWeight === 'bold';
                     const isItalic = el.fontStyle === 'italic';
                     const fontStyleName = isBold && isItalic ? 'bolditalic' : isBold ? 'bold' : isItalic ? 'italic' : 'normal';
-                    if (hasCustomFont) {
+                    const ffLower = (el.fontFamily || '').toLowerCase();
+                    const isSerif = ffLower.includes('serif') && !ffLower.includes('sans-serif');
+
+                    if (isSerif && loadedFonts.serif) {
+                        pdf.setFont('CustomSerif', fontStyleName);
+                    } else if (loadedFonts.sans) {
                         pdf.setFont('CustomSans', fontStyleName);
                     }
 
                     const [r, g, b] = hexToRgb(el.color || '#000000');
                     pdf.setTextColor(r, g, b);
-                    const ptSize = (el.fontSize || 16) * 0.75;
+                    const ptSize = (el.fontSize || 16) * pxToPt;
                     pdf.setFontSize(ptSize);
 
                     const align = (el.textAlign || 'center') as 'left' | 'center' | 'right';
@@ -1677,10 +1683,11 @@ const App = () => {
                         pdf.addImage(qrDataUrl, 'PNG', el.x, el.y, el.width, el.height);
                     } catch (e) { console.error("QR Export Error", e); }
                 } else if (el.type === ElementType.SIGNATURE) {
-                    // İmzadaki beyaz/açık gri arka planı temizleyip şeffaf PNG olarak ekle
+                    // İmzadaki beyaz/açık gri arka planı temizleyip orantılı (object-contain) şeffaf PNG olarak ekle
                     try {
-                        const cleanSigUrl = await cleanSignatureToTransparentPng(content);
-                        pdf.addImage(cleanSigUrl, 'PNG', el.x, el.y, el.width, el.height);
+                        const cleaned = await cleanSignatureToTransparentPng(content);
+                        const rect = computeContainRect(el.x, el.y, el.width, el.height, cleaned.width, cleaned.height);
+                        pdf.addImage(cleaned.dataUrl, 'PNG', rect.x, rect.y, rect.w, rect.h);
                     } catch (e) { console.error("Signature Export Error", e); }
                 } else if (content) {
                     try {
