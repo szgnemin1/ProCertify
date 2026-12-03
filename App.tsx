@@ -63,6 +63,7 @@ import {
   EyeOff
 } from 'lucide-react';
 import { jsPDF } from "jspdf";
+import { registerPdfFonts, hexToRgb, cleanSignatureToTransparentPng } from "./services/pdfHelper";
 import QRCode from 'qrcode';
 import JSZip from 'jszip';
 import { 
@@ -1573,6 +1574,7 @@ const App = () => {
   };
 
   const renderProjectToPDF = async (pdf: jsPDF, proj: CertificateProject, isFirstInDoc: boolean, activeValues: Record<string, string> = fillValues) => {
+        const hasCustomFont = await registerPdfFonts(pdf);
         const sides: Side[] = ['front', 'back'];
         const activeBackData = getActiveSideData(proj, 'back', true);
         const hasBack = activeBackData && (activeBackData.bgUrl || activeBackData.elements.length > 0);
@@ -1589,27 +1591,21 @@ const App = () => {
             const sideData = getActiveSideData(proj, side as Side, true);
             if (!sideData) continue;
 
-            const canvas = document.createElement('canvas');
-            canvas.width = proj.width;
-            canvas.height = proj.height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) continue;
-
+            // 1. Arkaplan görselini doğrudan PDF'e ekle
             if (sideData.bgUrl) {
-                const bgImg = new Image();
-                bgImg.src = sideData.bgUrl;
-                await new Promise<void>(resolve => {
-                    bgImg.onload = () => {
-                        ctx.drawImage(bgImg, 0, 0, proj.width, proj.height);
-                        resolve();
-                    };
-                    bgImg.onerror = () => resolve();
-                });
+                try {
+                    const imgFormat = sideData.bgUrl.startsWith('data:image/jpeg') || sideData.bgUrl.startsWith('data:image/jpg') ? 'JPEG' : 'PNG';
+                    pdf.addImage(sideData.bgUrl, imgFormat, 0, 0, proj.width, proj.height);
+                    if (!firstPageImgData) firstPageImgData = sideData.bgUrl;
+                } catch (e) {
+                    console.error("Background PDF render error:", e);
+                }
             } else {
-                 ctx.fillStyle = "#ffffff";
-                 ctx.fillRect(0,0, proj.width, proj.height);
+                pdf.setFillColor(255, 255, 255);
+                pdf.rect(0, 0, proj.width, proj.height, 'F');
             }
 
+            // 2. Elemanları vektörel metin ve şeffaf PNG olarak PDF'e ekle
             for (const el of sideData.elements) {
                 let content = '';
 
@@ -1622,70 +1618,77 @@ const App = () => {
 
                 if (el.type === ElementType.SIGNATURE && !content) continue;
 
-                // HANDLE CHOICE BOX PDF RENDER
+                // CHOICE_BOX (vektörel tik/onay işareti)
                 if (el.type === ElementType.CHOICE_BOX) {
-                    ctx.font = `${el.fontWeight || 400} ${el.fontSize}px ${el.fontFamily?.split(',')[0]}`;
-                    ctx.fillStyle = el.color || '#000';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
+                    const [r, g, b] = hexToRgb(el.color || '#000000');
+                    pdf.setTextColor(r, g, b);
+                    if (hasCustomFont) pdf.setFont('CustomSans', 'bold');
+                    pdf.setFontSize((el.fontSize || 16) * 0.75);
 
                     const opt1 = el.options?.[0] || 'Evet';
                     const isOpt1 = content === opt1;
-                    
                     const tickX = isOpt1 ? el.x : (el.secondaryX || el.x + 100);
                     const tickY = isOpt1 ? el.y : (el.secondaryY || el.y);
-                    
-                    ctx.fillText("✓", tickX + (el.width/2), tickY + (el.height/2));
-                    continue; 
+
+                    pdf.text('✓', tickX + (el.width / 2), tickY + (el.height / 2), {
+                        align: 'center',
+                        baseline: 'middle'
+                    });
+                    continue;
                 }
 
+                // METİN ELEMANLARI (Seçilebilir gerçek vektörel metin)
                 if (el.type === ElementType.TEXT || el.type === ElementType.DROPDOWN || el.type === ElementType.COMPANY || el.type === ElementType.TCKN) {
-                    ctx.font = `${el.fontStyle === 'italic' ? 'italic ' : ''}${el.fontWeight || 400} ${el.fontSize}px ${el.fontFamily?.split(',')[0]}`;
-                    ctx.fillStyle = el.color || '#000';
-                    const align = el.textAlign || 'center';
-                    ctx.textAlign = align as CanvasTextAlign;
-                    ctx.textBaseline = 'top'; 
-                    
                     let textToRender = content || '';
                     if (el.type === ElementType.TCKN) {
                         textToRender = maskTCKN(textToRender);
                     }
+                    if (!textToRender.trim()) continue;
 
-                    const allLines = getWrappedLines(ctx, textToRender, el.width);
-                    let startX = el.x; 
+                    const isBold = Number(el.fontWeight) >= 600 || el.fontWeight === 'bold';
+                    const isItalic = el.fontStyle === 'italic';
+                    const fontStyleName = isBold && isItalic ? 'bolditalic' : isBold ? 'bold' : isItalic ? 'italic' : 'normal';
+                    if (hasCustomFont) {
+                        pdf.setFont('CustomSans', fontStyleName);
+                    }
+
+                    const [r, g, b] = hexToRgb(el.color || '#000000');
+                    pdf.setTextColor(r, g, b);
+                    const ptSize = (el.fontSize || 16) * 0.75;
+                    pdf.setFontSize(ptSize);
+
+                    const align = (el.textAlign || 'center') as 'left' | 'center' | 'right';
+                    let startX = el.x;
                     if (align === 'center') startX = el.x + (el.width / 2);
                     if (align === 'right') startX = el.x + el.width;
-                    const startY = el.y; 
-                    const lineHeight = el.fontSize! * 1.2;
 
-                    allLines.forEach((line, idx) => {
-                        ctx.fillText(line, startX, startY + (idx * lineHeight));
+                    const lines = pdf.splitTextToSize(textToRender, el.width);
+                    pdf.text(lines, startX, el.y, {
+                        align,
+                        baseline: 'top',
+                        lineHeightFactor: 1.2
                     });
                 } else if (el.type === ElementType.QRCODE) {
                     try {
                         const qrDataUrl = await QRCode.toDataURL(content || ' ', {
-                             width: el.width, margin: 1,
+                             width: el.width * 2, margin: 1,
                              color: { dark: el.color || '#000000', light: '#00000000' }
                         });
-                        const img = new Image();
-                        img.src = qrDataUrl;
-                         await new Promise<void>(resolve => {
-                            img.onload = () => { ctx.drawImage(img, el.x, el.y, el.width, el.height); resolve(); };
-                            img.onerror = () => resolve(); 
-                        });
+                        pdf.addImage(qrDataUrl, 'PNG', el.x, el.y, el.width, el.height);
                     } catch (e) { console.error("QR Export Error", e); }
-                } else {
-                    const img = new Image();
-                    img.src = content;
-                    await new Promise<void>(resolve => {
-                        img.onload = () => { ctx.drawImage(img, el.x, el.y, el.width, el.height); resolve(); };
-                        img.onerror = () => resolve();
-                    });
+                } else if (el.type === ElementType.SIGNATURE) {
+                    // İmzadaki beyaz/açık gri arka planı temizleyip şeffaf PNG olarak ekle
+                    try {
+                        const cleanSigUrl = await cleanSignatureToTransparentPng(content);
+                        pdf.addImage(cleanSigUrl, 'PNG', el.x, el.y, el.width, el.height);
+                    } catch (e) { console.error("Signature Export Error", e); }
+                } else if (content) {
+                    try {
+                        const fmt = content.startsWith('data:image/jpeg') || content.startsWith('data:image/jpg') ? 'JPEG' : 'PNG';
+                        pdf.addImage(content, fmt, el.x, el.y, el.width, el.height);
+                    } catch (e) { console.error("Image Export Error", e); }
                 }
             }
-            const imgData = canvas.toDataURL('image/jpeg', 0.95);
-            if (!firstPageImgData) firstPageImgData = imgData;
-            pdf.addImage(imgData, 'JPEG', 0, 0, proj.width, proj.height);
         }
         return firstPageImgData;
   };
