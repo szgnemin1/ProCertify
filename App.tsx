@@ -2227,6 +2227,11 @@ const App = () => {
                 unit: 'px',
                 format: [firstProj.width, firstProj.height]
             });
+            pdf.setProperties({
+                author: 'Mehmet Emin Sezgin',
+                creator: 'ProCertify Studio — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+                subject: 'OSGB Eğitim Sertifikası'
+            });
 
             for (let i = 0; i < targetProjects.length; i++) {
                 const proj = targetProjects[i];
@@ -2299,6 +2304,11 @@ const App = () => {
                     orientation: proj.width > proj.height ? 'landscape' : 'portrait',
                     unit: 'px',
                     format: [proj.width, proj.height]
+                });
+                pdf.setProperties({
+                    author: 'Mehmet Emin Sezgin',
+                    creator: 'ProCertify Studio — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+                    subject: 'OSGB Eğitim Sertifikası'
                 });
 
                 const certImage = await renderProjectToPDF(pdf, proj, true, activeValues);
@@ -2505,6 +2515,11 @@ const App = () => {
         orientation: firstProj.width > firstProj.height ? 'landscape' : 'portrait',
         unit: 'px',
         format: [firstProj.width, firstProj.height]
+      });
+      pdf.setProperties({
+        author: 'Mehmet Emin Sezgin',
+        creator: 'ProCertify Studio — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+        subject: 'OSGB Eğitim Sertifikası'
       });
 
       for (let i = 0; i < pairs.length; i++) {

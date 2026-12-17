@@ -210,6 +210,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ getApiUrl, onLoginSucc
               </button>
             </form>
           )}
+          <div className="mt-6 pt-4 border-t border-slate-800/80 text-center text-[10px] text-slate-500">
+            © 2026 Mehmet Emin Sezgin · PolyForm Noncommercial 1.0.0
+          </div>
         </div>
       </div>
     </div>
