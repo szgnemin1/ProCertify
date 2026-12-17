@@ -7,6 +7,14 @@ export default defineConfig({
   base: process.env.NODE_ENV === 'production' ? './' : '/',
   build: {
     outDir: 'dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          pdf: ['jspdf', 'jszip', 'qrcode'],
+          vendor: ['react', 'react-dom', 'lucide-react']
+        }
+      }
+    }
   }
 });

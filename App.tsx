@@ -1,5 +1,19 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { TetkikQueueModal, TetkikQueueItem } from './components/TetkikQueueModal';
+import { LoginScreen } from './components/LoginScreen';
+import { ValidityTrackerView, ValidityItem, ValidityPersonGroup } from './components/ValidityTrackerView';
+import { ArchiveView } from './components/ArchiveView';
+import { UsersAndRulesPanel } from './components/UsersAndRulesPanel';
+import { FirmSpecialistAssignView } from './components/FirmSpecialistAssignView';
+import { SignaturesManagerView } from './components/SignaturesManagerView';
+import {
+  getEffectiveValidityRule,
+  extractIssueDateStr,
+  calculateCertificateValidity,
+  normalizeTrText
+} from './services/validityHelper';
 import { 
   Download, 
   Type, 
@@ -60,10 +74,16 @@ import {
   Lock,
   Unlock,
   Eye,
-  EyeOff
+  EyeOff,
+  Archive,
+  CalendarClock,
+  LogOut,
+  UserCheck,
+  Link2
 } from 'lucide-react';
 import { jsPDF } from "jspdf";
 import { registerPdfFonts, hexToRgb, cleanSignatureToTransparentPng, computeContainRect } from "./services/pdfHelper";
+import { detectCurriculumVariant, drawCurriculumBackTable } from "./services/vectorBackTable";
 import QRCode from 'qrcode';
 import JSZip from 'jszip';
 import { 
@@ -74,13 +94,15 @@ import {
   CertificateProject, 
   CertificateSide,
   BackgroundVariant,
-  Company 
+  Company,
+  AuthSession,
+  ValidityRule
 } from './types';
 import { TEMPLATES, FONTS, FONT_WEIGHTS } from './constants';
 import CanvasEditor from './components/CanvasEditor';
 import SignaturePad from './components/SignaturePad'; 
 
-type ViewMode = 'template' | 'settings' | 'fill' | 'projects';
+type ViewMode = 'queue' | 'fill' | 'validity' | 'archive' | 'projects' | 'template' | 'companies' | 'signatures' | 'settings';
 type Side = 'front' | 'back';
 type ExportMode = 'single' | 'separate';
 
@@ -121,7 +143,13 @@ const getApiUrl = (endpoint: string) => {
   return `${base}${endpoint}`;
 };
 
-const downloadFile = async (blob: Blob | ArrayBuffer, defaultFilename: string, mimeType: string, preAcquiredHandle?: any) => {
+const downloadFile = async (
+  blob: Blob | ArrayBuffer,
+  defaultFilename: string,
+  mimeType: string,
+  preAcquiredHandle?: any,
+  skipPicker: boolean = false
+) => {
   if (preAcquiredHandle) {
     try {
       const writable = await preAcquiredHandle.createWritable();
@@ -131,7 +159,7 @@ const downloadFile = async (blob: Blob | ArrayBuffer, defaultFilename: string, m
     } catch (err) {
       console.error("Failed to write to pre-acquired handle, falling back to standard download...", err);
     }
-  } else if ('showSaveFilePicker' in window) {
+  } else if (!skipPicker && 'showSaveFilePicker' in window) {
     try {
       const ext = defaultFilename.split('.').pop() || '';
       const handle = await (window as any).showSaveFilePicker({
@@ -165,7 +193,7 @@ const downloadFile = async (blob: Blob | ArrayBuffer, defaultFilename: string, m
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
   return true;
 };
 
@@ -173,14 +201,21 @@ const App = () => {
   const [projectFrontSelections, setProjectFrontSelections] = useState<Record<string, string>>({});
   const [projectBackSelections, setProjectBackSelections] = useState<Record<string, string>>({});
 
-  const getActiveSideData = (project: CertificateProject | undefined, side: Side, useFillSelection: boolean = false): CertificateSide | null => {
+  const getActiveSideData = (
+    project: CertificateProject | undefined,
+    side: Side,
+    useFillSelection: boolean = false,
+    customVariantId?: string
+  ): CertificateSide | null => {
     if (!project) return null;
     
     const sideData = side === 'front' ? project.front : project.back;
     const variants = side === 'front' ? project.frontVariants : project.backVariants;
     
     let selectedId: string | undefined;
-    if (side === 'front') {
+    if (customVariantId !== undefined) {
+        selectedId = customVariantId;
+    } else if (side === 'front') {
         selectedId = useFillSelection && projectFrontSelections[project.id] !== undefined 
             ? projectFrontSelections[project.id] 
             : project.selectedFrontId;
@@ -242,7 +277,7 @@ const App = () => {
 
   // UI State
   const [activeSide, setActiveSide] = useState<Side>('front');
-  const [currentView, setCurrentView] = useState<ViewMode>('fill');
+  const [currentView, setCurrentView] = useState<ViewMode>('queue');
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [showSigPermissions, setShowSigPermissions] = useState(false); 
   const [showOptionManager, setShowOptionManager] = useState(false); 
@@ -250,74 +285,91 @@ const App = () => {
   const [tempOptionInput, setTempOptionInput] = useState(''); 
   const [isEditingName, setIsEditingName] = useState(false); 
   const [showChoiceFields, setShowChoiceFields] = useState(false);
-  
-  // Admin Authentication State (Separate access for Projeler, Şablon, Ayarlar)
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
-    return localStorage.getItem('vps_session') === 'authenticated' && !!localStorage.getItem('vps_session_token');
+  const [companyTab, setCompanyTab] = useState<'specialist' | 'mapping' | 'list'>('specialist');
+  const [expiringSoonCount, setExpiringSoonCount] = useState(0);
+  const [tetkikCompaniesMeta, setTetkikCompaniesMeta] = useState<Array<{ name: string; hazardClass: string; assignedSpecialist: string }>>([]);
+
+  // Unified Role-Based Auth Session (Admin & Sevk İSG Uzmanı)
+  const [authSession, setAuthSession] = useState<AuthSession | null>(() => {
+    try {
+      const token = localStorage.getItem('vps_session_token');
+      const rawUser = localStorage.getItem('vps_session_user');
+      if (token && rawUser) {
+        const parsed = JSON.parse(rawUser);
+        if (parsed?.role && parsed?.name) {
+          return { role: parsed.role, name: parsed.name, token };
+        }
+      }
+      if (token && localStorage.getItem('vps_session') === 'authenticated') {
+        return { role: 'admin', name: 'Admin', token };
+      }
+    } catch (_) {}
+    return null;
   });
-  const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
-  const [adminTargetView, setAdminTargetView] = useState<ViewMode>('projects');
-  const [adminPasswordInput, setAdminPasswordInput] = useState('');
-  const [adminLoginError, setAdminLoginError] = useState('');
-  const [isAdminLoggingIn, setIsAdminLoggingIn] = useState(false);
-  const [showAdminPassword, setShowAdminPassword] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const isAdmin = authSession?.role === 'admin';
+  const isAdminAuthenticated = isAdmin;
+
+  // Verify existing token on mount
+  useEffect(() => {
+    const verify = async () => {
+      if (!authSession?.token) {
+        setAuthChecked(true);
+        return;
+      }
+      try {
+        const res = await fetch(getApiUrl('/api/auth/me'), {
+          headers: { Authorization: `Bearer ${authSession.token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.user?.role && data?.user?.name) {
+            const nextSession: AuthSession = { role: data.user.role, name: data.user.name, token: authSession.token };
+            localStorage.setItem('vps_session_user', JSON.stringify({ role: data.user.role, name: data.user.name }));
+            setAuthSession(nextSession);
+          }
+        } else {
+          localStorage.removeItem('vps_session_token');
+          localStorage.removeItem('vps_session_user');
+          localStorage.removeItem('vps_session');
+          setAuthSession(null);
+        }
+      } catch (_) {
+      } finally {
+        setAuthChecked(true);
+      }
+    };
+    verify();
+  }, []);
 
   useEffect(() => {
-    if (!isAdminAuthenticated && currentView !== 'fill') {
-      setCurrentView('fill');
+    if (!isAdmin && !['queue', 'fill', 'validity'].includes(currentView)) {
+      setCurrentView('queue');
     }
-  }, [isAdminAuthenticated, currentView]);
+  }, [isAdmin, currentView]);
 
-  const handleRequestAdminView = (view: ViewMode) => {
-    if (isAdminAuthenticated) {
-      setCurrentView(view);
-      setIsMobileNavOpen(false);
+  const handleLoginSuccess = (session: AuthSession) => {
+    localStorage.setItem('vps_session_token', session.token);
+    localStorage.setItem('vps_session_user', JSON.stringify({ role: session.role, name: session.name }));
+    if (session.role === 'admin') {
+      localStorage.setItem('vps_session', 'authenticated');
     } else {
-      setAdminTargetView(view);
-      setAdminPasswordInput('');
-      setAdminLoginError('');
-      setShowAdminLoginModal(true);
-      setIsMobileNavOpen(false);
+      localStorage.removeItem('vps_session');
     }
-  };
-
-  const handleAdminLoginSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!adminPasswordInput.trim()) {
-      setAdminLoginError('Lütfen şifrenizi girin.');
-      return;
-    }
-    setIsAdminLoggingIn(true);
-    setAdminLoginError('');
-    try {
-      const res = await fetch(getApiUrl('/api/login'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: adminPasswordInput })
-      });
-      const data = await res.json();
-      if (res.ok && data.success && data.token) {
-        localStorage.setItem('vps_session', 'authenticated');
-        localStorage.setItem('vps_session_token', data.token);
-        setIsAdminAuthenticated(true);
-        setShowAdminLoginModal(false);
-        setAdminPasswordInput('');
-        setCurrentView(adminTargetView);
-      } else {
-        setAdminLoginError(data.error || 'Hatalı şifre. Lütfen tekrar deneyin.');
-      }
-    } catch (err) {
-      setAdminLoginError('Sunucu ile iletişim kurulamadı.');
-    } finally {
-      setIsAdminLoggingIn(false);
-    }
+    setIsDataLoaded(false);
+    setAuthSession(session);
+    setAuthChecked(true);
+    setCurrentView('queue');
   };
 
   const handleAdminLogout = () => {
     localStorage.removeItem('vps_session');
     localStorage.removeItem('vps_session_token');
-    setIsAdminAuthenticated(false);
-    setCurrentView('fill');
+    localStorage.removeItem('vps_session_user');
+    setAuthSession(null);
+    setIsDataLoaded(false);
+    setCurrentView('queue');
   };
   
   // Signatures State
@@ -361,6 +413,293 @@ const App = () => {
   // --- Fill State ---
   const [mobileFillStep, setMobileFillStep] = useState<0 | 1 | 2>(0);
   const [fillValues, setFillValues] = useState<Record<string, string>>({});
+
+  // --- TETKİK (SEVK) BEKLEME LİSTESİ ENTEGRASYONU ---
+  const [isQueueModalOpen, setIsQueueModalOpen] = useState(false);
+  const [tetkikQueue, setTetkikQueue] = useState<TetkikQueueItem[]>([]);
+  const [isLoadingQueue, setIsLoadingQueue] = useState(false);
+  const [activeQueueItem, setActiveQueueItem] = useState<TetkikQueueItem | null>(null);
+  const [tetkikCompanyMappings, setTetkikCompanyMappings] = useState<Record<string, string>>({});
+
+  const loadValidityCount = async (explicitToken?: string) => {
+    const tk = explicitToken || authSession?.token || localStorage.getItem('vps_session_token');
+    if (!tk) return;
+    try {
+      const res = await fetch(getApiUrl('/api/certificates/validity'), {
+        headers: { Authorization: `Bearer ${tk}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data.items) ? data.items : [];
+        setExpiringSoonCount(list.filter((i: any) => i.status === 'EXPIRED' || i.status === 'CRITICAL_30').length);
+      }
+    } catch (_) {}
+  };
+
+  const loadTetkikQueue = async () => {
+    const tk = authSession?.token || localStorage.getItem('vps_session_token');
+    if (!tk) return;
+    setIsLoadingQueue(true);
+    try {
+      const headers = { Authorization: `Bearer ${tk}` };
+      const [queueResp, mapResp, metaResp] = await Promise.all([
+        fetch(getApiUrl('/api/tetkik-queue'), { headers }),
+        fetch(getApiUrl('/api/tetkik-company-mappings'), { headers }),
+        fetch(getApiUrl('/api/tetkik-companies-info'), { headers })
+      ]);
+      if (queueResp.ok) {
+        const data = await queueResp.json();
+        if (Array.isArray(data.queue)) {
+          setTetkikQueue(data.queue);
+        }
+      }
+      if (mapResp.ok) {
+        const mData = await mapResp.json();
+        if (mData && mData.mappings) {
+          setTetkikCompanyMappings(mData.mappings);
+        }
+      }
+      if (metaResp.ok) {
+        const infoData = await metaResp.json();
+        if (Array.isArray(infoData.companies)) {
+          setTetkikCompaniesMeta(infoData.companies);
+        }
+      }
+    } catch (_) {
+    } finally {
+      setIsLoadingQueue(false);
+    }
+  };
+
+  const handleSaveTetkikCompanyMappings = async (mappings: Record<string, string>, addCompanies?: string[]) => {
+    const tk = authSession?.token || localStorage.getItem('vps_session_token');
+    const resp = await fetch(getApiUrl('/api/tetkik-company-mappings'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(tk ? { Authorization: `Bearer ${tk}` } : {})
+      },
+      body: JSON.stringify({ mappings, addCompanies })
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.success) {
+      throw new Error(data.error || 'Eşleştirmeler kaydedilemedi');
+    }
+    if (data.mappings) setTetkikCompanyMappings(data.mappings);
+    if (Array.isArray(data.companies)) {
+      skipNextAutoSaveRef.current = true;
+      setCompanies(data.companies);
+    }
+  };
+
+  useEffect(() => {
+    if (!authSession?.token) return;
+    loadTetkikQueue();
+    loadValidityCount(authSession.token);
+    const timer = setInterval(() => {
+      loadTetkikQueue();
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [authSession?.token]);
+
+  const markActiveQueueCompleted = async (serialNos: string[] = []) => {
+    if (!activeQueueItem) return;
+    try {
+      const tk = authSession?.token || localStorage.getItem('vps_session_token');
+      const resp = await fetch(getApiUrl('/api/tetkik-queue/complete'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tk ? { Authorization: `Bearer ${tk}` } : {})
+        },
+        body: JSON.stringify({
+          referralId: activeQueueItem.referralId,
+          tcNo: activeQueueItem.tcNo,
+          serialNos
+        })
+      });
+      if (resp.ok) {
+        setActiveQueueItem(null);
+        loadTetkikQueue();
+      }
+    } catch (e) {
+      console.error('Tetkik queue complete error:', e);
+    }
+  };
+
+  const normalizeTrMatch = (val: string) =>
+    String(val || '')
+      .replace(/İ/g, 'i')
+      .replace(/I/g, 'i')
+      .replace(/ı/g, 'i')
+      .replace(/Ğ/g, 'g')
+      .replace(/ğ/g, 'g')
+      .replace(/Ü/g, 'u')
+      .replace(/ü/g, 'u')
+      .replace(/Ş/g, 's')
+      .replace(/ş/g, 's')
+      .replace(/Ö/g, 'o')
+      .replace(/ö/g, 'o')
+      .replace(/Ç/g, 'c')
+      .replace(/ç/g, 'c')
+      .toLowerCase()
+      .replace(/\u0307/g, '')
+      .replace(/\b(dr|uzm|prof|doc|ltd|sti|san|tic|as|limited|sirketi|anonim)\b\.?/g, ' ')
+      .replace(/[^a-z0-9]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const formatDateTR = (dateStr?: string) => {
+    if (!dateStr) return '';
+    if (/^\d{2}\.\d{2}\.\d{4}$/.test(dateStr.trim())) return dateStr.trim();
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return dateStr;
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    return `${dd}.${mm}.${d.getFullYear()}`;
+  };
+
+  const findMatchingSignatureUrl = (personName: string, allowedIds?: string[], preferStamp = false): string => {
+    const target = normalizeTrMatch(personName);
+    if (!target) return '';
+    const pool = signatures.filter(s => !allowedIds || allowedIds.length === 0 || allowedIds.includes(s.id));
+    const candidates = pool.filter(s => {
+      const sn = normalizeTrMatch(String(s.name || '').replace(/[0-9k]+$/i, ''));
+      return sn === target || sn.includes(target) || target.includes(sn);
+    });
+    if (candidates.length === 0) return '';
+    if (preferStamp) {
+      const stampMatch = candidates.find(s => /1$|k$/i.test(String(s.name || '').trim()));
+      if (stampMatch) return stampMatch.url;
+    } else {
+      const cleanMatch = candidates.find(s => !/1$|k$/i.test(String(s.name || '').trim()));
+      if (cleanMatch) return cleanMatch.url;
+    }
+    return candidates[0].url;
+  };
+
+  const handleSelectQueueItemForCertificate = (item: TetkikQueueItem) => {
+    // 1. Aktif projeler seçili değilse aktif olanları seç
+    const activeProjs = projects.filter(p => p.isActive !== false);
+    const targetProjs = selectedFillProjectIds.length > 0
+      ? projects.filter(p => selectedFillProjectIds.includes(p.id))
+      : activeProjs;
+    if (selectedFillProjectIds.length === 0 && activeProjs.length > 0) {
+      setSelectedFillProjectIds(activeProjs.map(p => p.id));
+    }
+
+    // 2. Firma adını ÖNCE kalıcı Sevk ↔ Sertifika eşleştirmesinden, yoksa ProCertify firma listesinden al
+    const mappedName = tetkikCompanyMappings[item.companyName];
+    const normComp = normalizeTrMatch(item.companyName);
+    const compTokens = normComp.split(' ').filter(w => w.length >= 2);
+    let matchedComp = mappedName ? companies.find(c => c.name === mappedName) : undefined;
+    if (!matchedComp) {
+      matchedComp = companies.find(c => {
+        const cn = normalizeTrMatch(c.name);
+        const sn = normalizeTrMatch(c.shortName || '');
+        return cn === normComp || (sn && sn === normComp);
+      });
+    }
+    if (!matchedComp && normComp.length >= 3) {
+      matchedComp = companies.find(c => {
+        const cn = normalizeTrMatch(c.name);
+        const sn = normalizeTrMatch(c.shortName || '');
+        return cn.includes(normComp) || normComp.includes(cn) || (sn.length >= 3 && (sn.includes(normComp) || normComp.includes(sn)));
+      });
+    }
+    if (!matchedComp && compTokens.length > 0) {
+      let bestScore = 0;
+      let bestComp: typeof companies[number] | undefined;
+      for (const c of companies) {
+        const cTokens = normalizeTrMatch(`${c.name} ${c.shortName || ''}`).split(' ').filter(w => w.length >= 2);
+        if (cTokens.length === 0) continue;
+        const hits = compTokens.filter(t => cTokens.some(ct => ct === t || ct.startsWith(t) || t.startsWith(ct))).length;
+        const ratio = hits / compTokens.length;
+        if (hits >= 1 && ratio >= 0.6 && hits > bestScore) {
+          bestScore = hits;
+          bestComp = c;
+        }
+      }
+      matchedComp = bestComp;
+    }
+    const finalCompanyName = mappedName || (matchedComp ? matchedComp.name : (item.companyName || ''));
+
+    // 3. Tehlike sınıfına göre Eğitim Katılım arka yüz varyantını seç
+    const nextBackSelections: Record<string, string> = { ...projectBackSelections };
+    const normHazard = normalizeTrMatch(item.hazardClass || '');
+    if (normHazard) {
+      targetProjs.forEach(proj => {
+        if (proj.backVariants && proj.backVariants.length > 0) {
+          const matchedVariant = proj.backVariants.find(v => {
+            const vn = normalizeTrMatch(v.name);
+            if (normHazard.includes('cok')) return vn.includes('cok');
+            if (normHazard.includes('az')) return vn.includes('az');
+            return vn === 'tehlikeli' || (vn.includes('tehlikeli') && !vn.includes('az') && !vn.includes('cok'));
+          });
+          if (matchedVariant) {
+            nextBackSelections[proj.id] = matchedVariant.id;
+          }
+        }
+      });
+    }
+
+    // 4. Sevk verilerini ProCertify alanlarına (normalizeKey) otomatik eşle
+    const birthTr = formatDateTR(item.birthDate);
+    const refDateTr = formatDateTR(item.referralDate || new Date().toISOString());
+    const nextFill: Record<string, string> = {};
+
+    // Tüm hedeflenen projelerin elemanlarını tara ve birebir eşle
+    targetProjs.forEach(proj => {
+      [proj.front, proj.back].forEach(side => {
+        if (!side?.elements) return;
+        side.elements.forEach(el => {
+          const rawLabel = el.label || el.id;
+          const key = normalizeKey(rawLabel);
+
+          if (el.type === ElementType.COMPANY) {
+            if (finalCompanyName) nextFill[key] = finalCompanyName;
+          } else if (el.type === ElementType.TCKN) {
+            if (item.tcNo) nextFill[key] = item.tcNo;
+          } else if (el.type === ElementType.SIGNATURE) {
+            const lk = normalizeTrMatch(rawLabel);
+            if (lk.includes('uzman') && item.specialistName) {
+              const url = findMatchingSignatureUrl(item.specialistName, el.allowedSignatureIds, false);
+              if (url) nextFill[key] = url;
+            } else if ((lk.includes('doktor') || lk.includes('hekim')) && item.doctorName) {
+              const isStamp = lk.includes('ks') || lk.includes('kase');
+              const url = findMatchingSignatureUrl(item.doctorName, el.allowedSignatureIds, isStamp);
+              if (url) nextFill[key] = url;
+            }
+          }
+
+          // TEXT alanları içindeki {PLACEHOLDER} anahtarlarını da eşle
+          if (el.type === ElementType.TEXT) {
+            const regex = /{([^{}]+)}/g;
+            let m;
+            while ((m = regex.exec(el.content)) !== null) {
+              const pKey = normalizeKey(m[1]);
+              const normP = normalizeTrMatch(m[1]);
+              if (normP.includes('ad soyad') || normP === 'adsoyad' || normP === 'isim') {
+                if (item.fullName) nextFill[pKey] = item.fullName;
+              } else if (normP.includes('tc') || normP.includes('kimlik')) {
+                if (item.tcNo) nextFill[pKey] = item.tcNo;
+              } else if (normP.includes('dogum')) {
+                if (birthTr) nextFill[pKey] = birthTr;
+              } else if (normP.includes('tarih')) {
+                if (refDateTr) nextFill[pKey] = refDateTr;
+              }
+            }
+          }
+        });
+      });
+    });
+
+    setProjectBackSelections(nextBackSelections);
+    setFillValues(nextFill);
+    setActiveQueueItem(item);
+    setIsQueueModalOpen(false);
+    setCurrentView('fill');
+  };
   const [isChatMode, setIsChatMode] = useState(true);
   const [chatHistory, setChatHistory] = useState<{id: string, sender: 'bot'|'user', text: string}[]>([]);
   const [currentChatStep, setCurrentChatStep] = useState(0);
@@ -426,19 +765,21 @@ const App = () => {
   };
 
   // --- PERSISTENCE ---
-  // Fetch data on mount
+  // Fetch data after auth session is established
   useEffect(() => {
+    if (!authSession?.token) return;
     const fetchData = async () => {
       let data: any = null;
       let isNetworkError = false;
       try {
-        const token = localStorage.getItem('vps_session_token');
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-        const res = await fetch(getApiUrl('/api/data'), { headers });
+        const res = await fetch(getApiUrl('/api/data'), {
+          headers: { Authorization: `Bearer ${authSession.token}` }
+        });
         if (res.ok) {
           data = await res.json();
-          console.log("FETCHED DATA FROM API:", data);
+        } else if (res.status === 401) {
+          handleAdminLogout();
+          return;
         } else {
           isNetworkError = true;
           console.warn("API responded with not ok:", res.status);
@@ -454,11 +795,9 @@ const App = () => {
 
       if (data) {
           if (data.projects && Array.isArray(data.projects) && data.projects.length > 0) {
-              console.log("Setting projects from API data", data.projects.length);
               setProjects(data.projects);
               setActiveProjectId(data.projects[0].id);
           } else if (!isNetworkError) {
-              console.log("Projects invalid or empty, creating new default project");
               const newP = createNewProject('Yeni Sertifika Projesi');
               setProjects([newP]);
               setActiveProjectId(newP.id);
@@ -466,8 +805,8 @@ const App = () => {
           
           if (data.signatures) setSignatures(data.signatures);
           if (data.companies) setCompanies(data.companies);
-                } else if (!isNetworkError) {
-          console.log("Data completely invalid or empty, creating new default project");
+          if (data.tetkikCompanyMappings) setTetkikCompanyMappings(data.tetkikCompanyMappings);
+      } else if (!isNetworkError) {
           const newP = createNewProject('Yeni Sertifika Projesi');
           setProjects([newP]);
           setActiveProjectId(newP.id);
@@ -475,19 +814,66 @@ const App = () => {
       setIsDataLoaded(true);
     };
     fetchData();
-  }, []);
+  }, [authSession?.token]);
 
-  // Save data on change
+  // Sunucudan gelen arka plan firma güncellemelerinin gereksiz POST /api/data tetiklemesini önle
+  const skipNextAutoSaveRef = useRef(false);
+
+  // Canlı Firma Senkronizasyonu: Fatura'dan yeni firma eklendiğinde F5 gerekmeden Sertifika listesine anlık yansır
   useEffect(() => {
-    if (!isDataLoaded || apiFetchFailed) return;
+    if (!isDataLoaded || !authSession?.token) return;
+    let isCancelled = false;
+
+    const refreshCompaniesFromServer = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const res = await fetch(getApiUrl('/api/companies'), {
+          headers: { Authorization: `Bearer ${authSession.token}` }
+        });
+        if (!res.ok || isCancelled) return;
+        const payload = await res.json();
+        if (Array.isArray(payload.companies)) {
+          setCompanies(prev => {
+            const prevSig = prev.map(c => `${c.id}|${c.name}|${c.shortName || ''}`).join(';;');
+            const nextSig = payload.companies.map((c: any) => `${c.id}|${c.name}|${c.shortName || ''}`).join(';;');
+            if (prevSig === nextSig) return prev;
+            skipNextAutoSaveRef.current = true;
+            return payload.companies;
+          });
+        }
+        if (payload.tetkikCompanyMappings && typeof payload.tetkikCompanyMappings === 'object') {
+          setTetkikCompanyMappings(payload.tetkikCompanyMappings);
+        }
+      } catch (_) {}
+    };
+
+    const onFocus = () => { refreshCompaniesFromServer(); };
+    const onVisibility = () => { if (document.visibilityState === 'visible') refreshCompaniesFromServer(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = setInterval(refreshCompaniesFromServer, 8000);
+
+    return () => {
+      isCancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(interval);
+    };
+  }, [isDataLoaded, authSession?.token]);
+
+  // Save data on change (ONLY ADMIN)
+  useEffect(() => {
+    if (!isDataLoaded || apiFetchFailed || !isAdmin || !authSession?.token) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
 
     const saveData = async () => {
-      const token = localStorage.getItem('vps_session_token');
-      if (!token) return; // Only admin changes are saved to server
+      const token = authSession.token;
+      if (!token) return;
 
       const dataObj = { projects, signatures, companies };
-      console.log("SAVING DATA TO API:", dataObj);
-      
       try {
         const result = await fetch(getApiUrl('/api/data'), {
           method: 'POST',
@@ -497,21 +883,17 @@ const App = () => {
           },
           body: JSON.stringify(dataObj)
         });
-        if (result.status === 401) {
-          localStorage.removeItem('vps_session');
-          localStorage.removeItem('vps_session_token');
-          setIsAdminAuthenticated(false);
+        if (result.status === 401 || result.status === 403) {
           return;
         }
-        console.log("SAVE DATA RESULT:", await result.text());
       } catch (error) {
         console.error("Failed to save data to API:", error);
       }
     };
 
-    const timer = setTimeout(saveData, 2500);
+    const timer = setTimeout(saveData, 1500);
     return () => clearTimeout(timer);
-  }, [projects, signatures, companies, isDataLoaded]);
+  }, [projects, signatures, companies, isDataLoaded, isAdmin, authSession?.token]);
 
   useEffect(() => {
      if (isDataLoaded && !projects.find(p => p.id === activeProjectId) && projects.length > 0) {
@@ -1184,6 +1566,21 @@ const App = () => {
     setChatOptionSearch('');
   };
 
+  if (!authChecked) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-slate-950 text-white">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-amber-500 mx-auto mb-3"></div>
+          <p className="text-xs text-slate-400">Oturum kontrol ediliyor...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authSession) {
+    return <LoginScreen getApiUrl={getApiUrl} onLoginSuccess={handleLoginSuccess} />;
+  }
+
   if (!isDataLoaded) {
       return (
           <div className="flex items-center justify-center h-screen bg-slate-900 text-white">
@@ -1303,6 +1700,14 @@ const App = () => {
 
   const deleteSignature = (id: string) => {
       setSignatures(prev => prev.filter(s => s.id !== id));
+  };
+
+  const handleSaveSignature = (sig: SavedSignature) => {
+      setSignatures(prev => (
+          prev.some(s => s.id === sig.id)
+              ? prev.map(s => (s.id === sig.id ? sig : s))
+              : [...prev, sig]
+      ));
   };
   
   const handlePasswordChange = async () => {
@@ -1552,8 +1957,11 @@ const App = () => {
   };
 
   const generateFilename = (pattern: string, values: Record<string, string>) => {
-      const name = formatContent(pattern, values);
-      return name.replace(/[^a-z0-9ğüşıöçĞÜŞİÖÇ\-\. ]/gi, '_') + '.pdf';
+      const name = formatContent(pattern, values)
+          .replace(/[^a-z0-9ğüşıöçĞÜŞİÖÇ\-\. ]/gi, '_')
+          .replace(/_+/g, '_')
+          .replace(/^[_\.\s]+|[_\.\s]+$/g, '');
+      return (name || 'Sertifika') + '.pdf';
   };
 
   const getWrappedLines = (ctx: CanvasRenderingContext2D, text: string, maxWidth: number) => {
@@ -1577,7 +1985,7 @@ const App = () => {
         const loadedFonts = await registerPdfFonts(pdf);
         const pxToPt = pdf.internal.scaleFactor || (96 / 72);
         const sides: Side[] = ['front', 'back'];
-        const activeBackData = getActiveSideData(proj, 'back', true);
+        const activeBackData = getActiveSideData(proj, 'back', true, activeValues[`bg_back_${proj.id}`]);
         const hasBack = activeBackData && (activeBackData.bgUrl || activeBackData.elements.length > 0);
         const sidesToPrint = hasBack ? sides : ['front'];
         let pageAddedForProj = false;
@@ -1589,7 +1997,7 @@ const App = () => {
             }
             pageAddedForProj = true;
 
-            const sideData = getActiveSideData(proj, side as Side, true);
+            const sideData = getActiveSideData(proj, side as Side, true, activeValues[`bg_${side}_${proj.id}`]);
             if (!sideData) continue;
 
             // 1. Arkaplan görselini doğrudan PDF'e ekle
@@ -1604,6 +2012,13 @@ const App = () => {
             } else {
                 pdf.setFillColor(255, 255, 255);
                 pdf.rect(0, 0, proj.width, proj.height, 'F');
+            }
+
+            if (side === 'back') {
+                const currVariant = detectCurriculumVariant(proj.name, sideData.name);
+                if (currVariant) {
+                    drawCurriculumBackTable(pdf, currVariant, proj.width, proj.height, loadedFonts);
+                }
             }
 
             // 2. Elemanları vektörel metin ve şeffaf PNG olarak PDF'e ekle
@@ -1622,19 +2037,21 @@ const App = () => {
                 // CHOICE_BOX (vektörel tik/onay işareti)
                 if (el.type === ElementType.CHOICE_BOX) {
                     const [r, g, b] = hexToRgb(el.color || '#000000');
-                    pdf.setTextColor(r, g, b);
-                    if (loadedFonts.sans) pdf.setFont('CustomSans', 'bold');
-                    pdf.setFontSize((el.fontSize || 16) * pxToPt);
-
                     const opt1 = el.options?.[0] || 'Evet';
                     const isOpt1 = content === opt1;
                     const tickX = isOpt1 ? el.x : (el.secondaryX || el.x + 100);
                     const tickY = isOpt1 ? el.y : (el.secondaryY || el.y);
 
-                    pdf.text('✓', tickX + (el.width / 2), tickY + (el.height / 2), {
-                        align: 'center',
-                        baseline: 'middle'
-                    });
+                    pdf.setDrawColor(r, g, b);
+                    pdf.setLineWidth(Math.max(2, el.width * 0.1));
+                    const x1 = tickX + el.width * 0.22;
+                    const y1 = tickY + el.height * 0.52;
+                    const x2 = tickX + el.width * 0.43;
+                    const y2 = tickY + el.height * 0.74;
+                    const x3 = tickX + el.width * 0.80;
+                    const y3 = tickY + el.height * 0.26;
+                    pdf.line(x1, y1, x2, y2);
+                    pdf.line(x2, y2, x3, y3);
                     continue;
                 }
 
@@ -1683,11 +2100,56 @@ const App = () => {
                         pdf.addImage(qrDataUrl, 'PNG', el.x, el.y, el.width, el.height);
                     } catch (e) { console.error("QR Export Error", e); }
                 } else if (el.type === ElementType.SIGNATURE) {
-                    // İmzadaki beyaz/açık gri arka planı temizleyip orantılı (object-contain) şeffaf PNG olarak ekle
+                    // İmzadaki beyaz/açık gri arka planı temizleyip orantılı (object-contain) şeffaf PNG olarak ekle;
+                    // Vektör kaşe metni varsa önce net vektör metni yazıp üstüne şeffaf imzayı oturt
                     try {
+                        const matchedSig = signatures.find(s => s.url === content);
+                        const captionLines = (matchedSig?.captionText || '')
+                            .split('\n')
+                            .map(l => l.trim())
+                            .filter(Boolean);
+
+                        if (captionLines.length > 0 && matchedSig) {
+                            const fs = matchedSig.captionFontSize || 10;
+                            const lh = fs * 1.25;
+                            const [r, g, b] = hexToRgb(matchedSig.captionColor || '#0f172a');
+                            pdf.setTextColor(r, g, b);
+                            pdf.setFontSize(fs * pxToPt);
+                            const wrappedAll: { text: string; isFirstLine: boolean }[] = [];
+                            captionLines.forEach((rawLine, idx) => {
+                                if (loadedFonts.sans) {
+                                    pdf.setFont('CustomSans', idx === 0 ? 'bold' : 'normal');
+                                }
+                                const split = pdf.splitTextToSize(rawLine, Math.max(10, el.width - 8));
+                                split.forEach((sl: string) => {
+                                    wrappedAll.push({ text: sl, isFirstLine: idx === 0 });
+                                });
+                            });
+                            const blockHeight = wrappedAll.length * lh;
+                            let currentY = el.y + Math.max(2, (el.height - blockHeight) / 2);
+                            const centerX = el.x + (el.width / 2);
+                            for (const item of wrappedAll) {
+                                if (loadedFonts.sans) {
+                                    pdf.setFont('CustomSans', item.isFirstLine ? 'bold' : 'normal');
+                                }
+                                pdf.text(item.text, centerX, currentY, { align: 'center', baseline: 'top' });
+                                currentY += lh;
+                            }
+                        }
+
                         const cleaned = await cleanSignatureToTransparentPng(content);
-                        const rect = computeContainRect(el.x, el.y, el.width, el.height, cleaned.width, cleaned.height);
-                        pdf.addImage(cleaned.dataUrl, 'PNG', rect.x, rect.y, rect.w, rect.h);
+                        const baseRect = computeContainRect(el.x, el.y, el.width, el.height, cleaned.width, cleaned.height);
+                        if (captionLines.length > 0 && matchedSig) {
+                            const sigScale = matchedSig.signatureScale ?? 1;
+                            const sigOffsetY = matchedSig.signatureOffsetY ?? -8;
+                            const scaledW = baseRect.w * sigScale;
+                            const scaledH = baseRect.h * sigScale;
+                            const rectX = el.x + (el.width - scaledW) / 2;
+                            const rectY = el.y + (el.height - scaledH) / 2 + sigOffsetY;
+                            pdf.addImage(cleaned.dataUrl, 'PNG', rectX, rectY, scaledW, scaledH);
+                        } else {
+                            pdf.addImage(cleaned.dataUrl, 'PNG', baseRect.x, baseRect.y, baseRect.w, baseRect.h);
+                        }
                     } catch (e) { console.error("Signature Export Error", e); }
                 } else if (content) {
                     try {
@@ -1721,6 +2183,7 @@ const App = () => {
     
     // 1. Masaüstü tarayıcılarda dosya seçme penceresini AÇMAK İÇİN
     // user gesture (tıklama) kaybolmadan hemen önce dosyayı nereye kaydedeceğini soruyoruz.
+    const pickerStart = Date.now();
     try {
         if (exportMode === 'single') {
             const firstProj = targetProjects[0];
@@ -1742,10 +2205,11 @@ const App = () => {
             }
         }
     } catch (err: any) {
-        if (err.name === 'AbortError') {
-            return; // Kullanıcı iptal etti, işlemi durdur
+        if (err.name === 'AbortError' && Date.now() - pickerStart > 350) {
+            return; // Gerçek kullanıcı kaydetme penceresini açıp İptal etti
         }
         console.warn("Dosya seçici açılamadı, varsayılan indirme kullanılacak...", err);
+        fileHandle = null;
     }
 
     setIsGenerating(true);
@@ -1796,6 +2260,7 @@ const App = () => {
                             company: companyVal,
                             fields: getVerificationPayload(activeValues),
                             projects: [proj.name],
+                            projectIds: [proj.id],
                             date: new Date().toISOString(),
                             image: certImage
                           })
@@ -1812,7 +2277,11 @@ const App = () => {
             }
             
             const pdfBlob = pdf.output('blob');
-            await downloadFile(pdfBlob, exportFilename, 'application/pdf', fileHandle);
+            await downloadFile(pdfBlob, exportFilename, 'application/pdf', fileHandle, true);
+            if (activeQueueItem) {
+                await markActiveQueueCompleted([]);
+            }
+            loadValidityCount();
 
         } else {
             const zip = new JSZip();
@@ -1858,6 +2327,7 @@ const App = () => {
                             company: companyVal,
                             fields: getVerificationPayload(activeValues),
                             projects: [proj.name],
+                            projectIds: [proj.id],
                             date: new Date().toISOString(),
                             image: certImage
                           })
@@ -1893,7 +2363,11 @@ const App = () => {
 
             setProgress(99); // Generating zip
             const zipBlob = await zip.generateAsync({ type: 'blob' });
-            await downloadFile(zipBlob, exportFilename, 'application/zip', fileHandle);
+            await downloadFile(zipBlob, exportFilename, 'application/zip', fileHandle, true);
+            if (activeQueueItem) {
+                await markActiveQueueCompleted([]);
+            }
+            loadValidityCount();
 
             alert(`${savedCount} adet dosya başarıyla ZIP olarak indirildi!`);
         }
@@ -1914,15 +2388,22 @@ const App = () => {
   const currentSideBg = currentSideData?.bgUrl || '';
   const selectedElement = currentSideElements.find(el => el.id === selectedId);
 
-  const getPreviewElements = (proj: CertificateProject, side: Side, useFill: boolean = true) => {
-    const sideData = getActiveSideData(proj, side, useFill);
+  const getPreviewElements = (
+    proj: CertificateProject,
+    side: Side,
+    useFill: boolean = true,
+    customValues?: Record<string, string>
+  ) => {
+    const vals = customValues || fillValues;
+    const customVarId = customValues ? customValues[`bg_${side}_${proj.id}`] : undefined;
+    const sideData = getActiveSideData(proj, side, useFill, customVarId);
     if (!sideData) return [];
     return sideData.elements.map(el => {
       if (el.type === ElementType.QRCODE || el.type === ElementType.TEXT) {
-         return { ...el, content: formatContent(el.content, fillValues) };
+         return { ...el, content: formatContent(el.content, vals) };
       }
       const key = normalizeKey(el.label || '');
-      const val = fillValues[key];
+      const val = vals[key];
       if (el.type === ElementType.TCKN) {
           if (val) return { ...el, content: maskTCKN(val) };
           return el;
@@ -1932,19 +2413,232 @@ const App = () => {
     });
   };
 
+  const resolveProjectForValidityItem = (item: ValidityItem): CertificateProject | undefined => {
+    const pid = item.projectIds?.[0];
+    if (pid) {
+      const byId = projects.find(p => p.id === pid);
+      if (byId) return byId;
+    }
+    const pname = item.projects?.[0];
+    if (pname) {
+      const normName = turkishToLower(pname.trim());
+      return projects.find(p => turkishToLower((p.name || '').trim()) === normName);
+    }
+    return undefined;
+  };
+
+  const resolveStoredFieldsToFillValues = (storedFields?: Record<string, string>, extraValues?: Record<string, string>) => {
+    const values: Record<string, string> = {};
+    const frontSel: Record<string, string> = {};
+    const backSel: Record<string, string> = {};
+
+    if (storedFields) {
+      for (const [rawK, rawV] of Object.entries(storedFields)) {
+        if (rawV === undefined || rawV === null) continue;
+        const valStr = String(rawV);
+        if (rawK.startsWith('bg_front_')) {
+          const pid = rawK.slice('bg_front_'.length);
+          frontSel[pid] = valStr;
+          values[rawK] = valStr;
+          continue;
+        }
+        if (rawK.startsWith('bg_back_')) {
+          const pid = rawK.slice('bg_back_'.length);
+          backSel[pid] = valStr;
+          values[rawK] = valStr;
+          continue;
+        }
+        const nk = normalizeKey(rawK);
+        if (!valStr.startsWith('data:image/')) {
+          const sigMatch = signatures.find(s => turkishToLower(s.name.trim()) === turkishToLower(valStr.trim()));
+          values[nk] = sigMatch ? sigMatch.url : valStr;
+        } else {
+          values[nk] = valStr;
+        }
+      }
+    }
+
+    if (extraValues) {
+      for (const [k, v] of Object.entries(extraValues)) {
+        values[k] = v;
+      }
+    }
+    return { values, frontSel, backSel };
+  };
+
+  const handleEditValidityGroup = (group: ValidityPersonGroup) => {
+    const mergedFields: Record<string, string> = {};
+    group.items.forEach(it => {
+      if (it.fields) Object.assign(mergedFields, it.fields);
+    });
+    const { values, frontSel, backSel } = resolveStoredFieldsToFillValues(mergedFields);
+    const matchedIds = Array.from(
+      new Set(
+        group.items
+          .map(it => resolveProjectForValidityItem(it)?.id)
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+    if (matchedIds.length > 0) {
+      setSelectedFillProjectIds(matchedIds);
+    }
+    setFillValues(values);
+    setProjectFrontSelections(frontSel);
+    setProjectBackSelections(backSel);
+    setIsChatMode(false);
+    setCurrentView('fill');
+  };
+
+  const handleDownloadValidityGroup = async (group: ValidityPersonGroup) => {
+    const pairs = group.items
+      .map(item => ({ item, proj: resolveProjectForValidityItem(item) }))
+      .filter((x): x is { item: ValidityItem; proj: CertificateProject } => Boolean(x.proj));
+
+    if (pairs.length === 0) {
+      alert('Bu kayda ait sertifika şablonu bulunamadı.');
+      return;
+    }
+
+    try {
+      const firstProj = pairs[0].proj;
+      const pdf = new jsPDF({
+        orientation: firstProj.width > firstProj.height ? 'landscape' : 'portrait',
+        unit: 'px',
+        format: [firstProj.width, firstProj.height]
+      });
+
+      for (let i = 0; i < pairs.length; i++) {
+        const { item, proj } = pairs[i];
+        const { values } = resolveStoredFieldsToFillValues(item.fields, {
+          'seri no': item.serialNo,
+          'seri numarasi': item.serialNo,
+          'sertifika no': item.serialNo
+        });
+        await renderProjectToPDF(pdf, proj, i === 0, values);
+      }
+
+      const rawBase = `${group.fullName || 'Sertifika'}_${group.issueDateDisplay || ''}_Sertifikalar`
+        .replace(/[^a-z0-9ğüşıöçĞÜŞİÖÇ\-\. ]/gi, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[_\.\s]+|[_\.\s]+$/g, '');
+      const filename = (rawBase || 'Sertifikalar') + '.pdf';
+      await downloadFile(pdf.output('blob'), filename, 'application/pdf', null, true);
+    } catch (e: any) {
+      console.error('Validity PDF download failed:', e);
+      alert('PDF oluşturulurken hata oluştu: ' + (e?.message || String(e)));
+    }
+  };
+
+  const renderValidityItemPreview = (item: ValidityItem) => {
+    const proj = resolveProjectForValidityItem(item);
+    if (!proj) {
+      return item.image ? (
+        <img src={item.image} alt={item.serialNo} className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-950" />
+      ) : null;
+    }
+    const { values } = resolveStoredFieldsToFillValues(item.fields, {
+      'seri no': item.serialNo,
+      'seri numarasi': item.serialNo,
+      'sertifika no': item.serialNo
+    });
+    const frontSide = getActiveSideData(proj, 'front', true, values[`bg_front_${proj.id}`]);
+    const backSide = getActiveSideData(proj, 'back', true, values[`bg_back_${proj.id}`]);
+    const hasBack = Boolean(backSide && (backSide.bgUrl || backSide.elements.length > 0));
+    const previewScale = Math.min(680 / proj.width, 1);
+
+    return (
+      <div className="flex flex-col items-center gap-6">
+        <div className="rounded-lg overflow-hidden border border-slate-700 shadow-2xl">
+          <CanvasEditor
+            elements={getPreviewElements(proj, 'front', true, values)}
+            width={proj.width}
+            height={proj.height}
+            bgUrl={frontSide?.bgUrl || ''}
+            selectedId={null}
+            onSelect={() => {}}
+            onUpdateElement={() => {}}
+            onDeleteElement={() => {}}
+            scale={previewScale}
+            readOnly={true}
+            signatures={signatures}
+          />
+        </div>
+        {hasBack && (
+          <div className="rounded-lg overflow-hidden border border-slate-700 shadow-2xl">
+            <CanvasEditor
+              elements={getPreviewElements(proj, 'back', true, values)}
+              width={proj.width}
+              height={proj.height}
+              bgUrl={backSide?.bgUrl || ''}
+              selectedId={null}
+              onSelect={() => {}}
+              onUpdateElement={() => {}}
+              onDeleteElement={() => {}}
+              scale={previewScale}
+              readOnly={true}
+              signatures={signatures}
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const computeFillValidityPreviews = () => {
+    let companyVal = '';
+    for (const [k, v] of Object.entries(fillValues)) {
+      if (v && typeof v === 'string') {
+        const lk = normalizeTrText(k);
+        if (lk.includes('firma') || lk.includes('kurum') || lk.includes('sirket') || lk.includes('şirket') || lk.includes('company')) {
+          companyVal = v.trim();
+          break;
+        }
+      }
+    }
+    const effectiveCompany = companyVal || activeQueueItem?.companyName || '';
+    const normComp = normalizeTrText(effectiveCompany);
+    let matchedTetkik = tetkikCompaniesMeta.find(c => normalizeTrText(c.name) === normComp);
+    if (!matchedTetkik && effectiveCompany) {
+      for (const [tName, mappedPro] of Object.entries(tetkikCompanyMappings || {})) {
+        if (normalizeTrText(mappedPro) === normComp) {
+          matchedTetkik = tetkikCompaniesMeta.find(c => normalizeTrText(c.name) === normalizeTrText(tName));
+          if (matchedTetkik) break;
+        }
+      }
+    }
+    const hazardClass = matchedTetkik?.hazardClass || activeQueueItem?.hazardClass || 'Tehlikeli';
+    const issueRaw = extractIssueDateStr(fillValues);
+    return projects
+      .filter(p => selectedFillProjectIds.includes(p.id))
+      .map(p => {
+        const rule = getEffectiveValidityRule(p.name, p.validityRule);
+        const calc = calculateCertificateValidity(issueRaw, hazardClass, rule);
+        return {
+          projectId: p.id,
+          projectName: p.name,
+          hazardClass: calc.hazardClassUsed,
+          validUntilDisplay: calc.validUntilDisplay,
+          validityYears: calc.validityYears,
+        };
+      });
+  };
+
+  const pendingReadyCount = tetkikQueue.filter(q => q.queueStatus === 'WAITING_CERTIFICATE').length;
+  const fillValidityPreviews = currentView === 'fill' ? computeFillValidityPreviews() : [];
+
   return (
     <div className="flex flex-col md:flex-row h-[100dvh] bg-slate-900 text-slate-200 overflow-hidden font-sans selection:bg-amber-500/30 w-full relative">
       
-      {/* SERVER SAVE MODAL */}
-      
-
       {/* MOBILE HEADER */}
       <div className="md:hidden flex items-center justify-between p-4 bg-slate-950 border-b border-slate-800 shrink-0 z-40 w-full">
          <div className="flex items-center gap-3">
             <div className="w-8 h-8 bg-gradient-to-br from-amber-500 to-amber-700 rounded-lg flex items-center justify-center shadow-lg">
-               <FileText className="text-white" size={16} />
+               <FileBadge className="text-white" size={16} />
             </div>
-            <span className="font-bold text-white text-lg tracking-tight">ProCertify</span>
+            <div>
+              <span className="font-bold text-white text-base tracking-tight block leading-none">ProCertify</span>
+              <span className="text-[10px] text-slate-400">{isAdmin ? 'Admin Paneli' : authSession.name}</span>
+            </div>
          </div>
          <button onClick={() => setIsMobileNavOpen(true)} className="p-2 text-slate-400 hover:text-white transition bg-slate-900 rounded-lg border border-slate-700">
            <Menu size={20} />
@@ -1960,107 +2654,327 @@ const App = () => {
       )}
 
       {/* SIDEBAR NAVIGATION */}
-      <div className={`fixed inset-y-0 left-0 z-[100] transform transition-transform duration-300 ease-in-out md:relative md:translate-x-0 w-[240px] md:w-20 bg-slate-950 md:border-r border-slate-800 flex flex-col items-center py-6 px-4 md:px-0 gap-6 md:gap-8 shrink-0 select-none shadow-2xl md:shadow-none ${isMobileNavOpen ? 'translate-x-0' : '-translate-x-full'}`}>
+      <div className={`fixed inset-y-0 left-0 z-[100] transform transition-transform duration-300 ease-in-out md:relative md:translate-x-0 w-[250px] md:w-60 bg-slate-950 border-r border-slate-800 flex flex-col py-5 px-3 gap-4 shrink-0 select-none shadow-2xl md:shadow-none ${isMobileNavOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         
-        {/* Mobile Sidebar Header */}
-        <div className="flex md:hidden items-center justify-between w-full pb-4 border-b border-slate-800">
-           <div className="flex items-center gap-3">
-              <div className="w-8 h-8 bg-gradient-to-br from-amber-500 to-amber-700 rounded-lg flex items-center justify-center shadow-lg">
-                 <FileText className="text-white" size={16} />
+        {/* Brand & Close (Mobile) */}
+        <div className="flex items-center justify-between px-2 pb-4 border-b border-slate-800">
+           <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 bg-gradient-to-br from-amber-500 to-amber-700 rounded-xl flex items-center justify-center shadow-lg shadow-amber-900/40 shrink-0">
+                 <FileBadge className="text-white" size={20} />
               </div>
-              <span className="font-bold text-white text-lg tracking-tight">Menü</span>
+              <div className="min-w-0">
+                <div className="font-bold text-white text-sm tracking-tight truncate">ProCertify</div>
+                <div className="text-[10px] text-slate-400 truncate">Sertifika Sistemi</div>
+              </div>
            </div>
-           <button onClick={() => setIsMobileNavOpen(false)} className="p-1.5 text-slate-400 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition border border-slate-700">
-             <X size={20} />
+           <button onClick={() => setIsMobileNavOpen(false)} className="md:hidden p-1.5 text-slate-400 hover:text-white bg-slate-900 rounded-lg border border-slate-700">
+             <X size={18} />
            </button>
         </div>
 
-        <div className="hidden md:flex w-10 h-10 bg-gradient-to-br from-amber-500 to-amber-700 rounded-xl items-center justify-center shadow-lg shadow-amber-900/40">
-           <FileText className="text-white" size={24} />
+        {/* Active User Badge */}
+        <div className={`px-3 py-2.5 rounded-xl border flex items-center gap-2.5 ${isAdmin ? 'bg-amber-500/10 border-amber-500/30' : 'bg-blue-500/10 border-blue-500/30'}`}>
+          <div className={`p-1.5 rounded-lg shrink-0 ${isAdmin ? 'bg-amber-500/20 text-amber-400' : 'bg-blue-500/20 text-blue-400'}`}>
+            {isAdmin ? <ShieldCheck size={16} /> : <UserCheck size={16} />}
+          </div>
+          <div className="min-w-0">
+            <div className={`text-[10px] font-bold uppercase tracking-wider ${isAdmin ? 'text-amber-400' : 'text-blue-400'}`}>
+              {isAdmin ? 'Yönetici (Admin)' : 'İSG Uzmanı'}
+            </div>
+            <div className="text-xs font-bold text-white truncate">{authSession.name}</div>
+          </div>
         </div>
         
-        <div className="flex flex-col w-full gap-2 flex-1 justify-start">
-           {/* Doldur Tab - Always available */}
+        <div className="flex flex-col gap-1 flex-1 overflow-y-auto custom-scrollbar pr-0.5">
+           <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">Çalışma Alanı</div>
+
+           <button 
+             onClick={() => { setCurrentView('queue'); loadTetkikQueue(); setIsMobileNavOpen(false); }} 
+             className={`px-3 py-2.5 w-full flex items-center justify-between rounded-xl text-xs font-semibold transition-all ${currentView === 'queue' ? 'bg-amber-600 text-white shadow-lg shadow-amber-900/30' : 'text-slate-300 hover:text-white hover:bg-slate-900'}`}
+           >
+             <span className="flex items-center gap-2.5">
+               <CheckSquare size={17} />
+               <span>Bekleyen Evraklar</span>
+             </span>
+             {pendingReadyCount > 0 && (
+               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${currentView === 'queue' ? 'bg-white text-amber-700' : 'bg-blue-600 text-white'}`}>
+                 {pendingReadyCount}
+               </span>
+             )}
+           </button>
+
            <button 
              onClick={() => { setCurrentView('fill'); setIsMobileNavOpen(false); }} 
-             className={`p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 transition-all relative rounded-lg md:rounded-none ${currentView === 'fill' ? 'text-amber-500 bg-slate-800/50' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 md:hover:bg-transparent'}`}
-             title="Sertifika Doldurma Modu"
+             className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${currentView === 'fill' ? 'bg-amber-600 text-white shadow-lg shadow-amber-900/30' : 'text-slate-300 hover:text-white hover:bg-slate-900'}`}
            >
-             <PenTool size={20} className="md:w-6 md:h-6 shrink-0" />
-             <span className="text-sm md:text-[10px] font-medium block">Doldur</span>
-             {currentView === 'fill' && <div className="absolute left-0 top-0 bottom-0 w-1 bg-amber-500 rounded-r hidden md:block"></div>}
+             <PenTool size={17} />
+             <span>Sertifika Doldur</span>
            </button>
 
-           {/* Separate Entrance for Other Sections (Projeler, Şablon, Ayarlar) */}
-           {!isAdminAuthenticated ? (
-             <div className="pt-3 border-t border-slate-800/80 w-full mt-2">
+           <button 
+             onClick={() => { setCurrentView('validity'); setIsMobileNavOpen(false); }} 
+             className={`px-3 py-2.5 w-full flex items-center justify-between rounded-xl text-xs font-semibold transition-all ${currentView === 'validity' ? 'bg-amber-600 text-white shadow-lg shadow-amber-900/30' : 'text-slate-300 hover:text-white hover:bg-slate-900'}`}
+           >
+             <span className="flex items-center gap-2.5">
+               <CalendarClock size={17} />
+               <span>Geçerlilik Takibi</span>
+             </span>
+             {expiringSoonCount > 0 && (
+               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                 {expiringSoonCount}
+               </span>
+             )}
+           </button>
+
+           {isAdmin && (
+             <>
+               <div className="px-2 pt-4 pb-1 text-[10px] font-bold uppercase tracking-wider text-amber-500/80 border-t border-slate-800/80 mt-2">
+                 Admin Yönetimi
+               </div>
+
                <button 
-                 onClick={() => handleRequestAdminView('projects')} 
-                 className="p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 text-slate-400 hover:text-amber-400 hover:bg-amber-500/10 transition-all rounded-lg md:rounded-none group"
-                 title="Yönetim & Tasarım Paneli (Şifre Korumalı)"
+                 onClick={() => { setCurrentView('archive'); setIsMobileNavOpen(false); }} 
+                 className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${currentView === 'archive' ? 'bg-slate-800 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-white hover:bg-slate-900'}`}
                >
-                 <div className="relative">
-                   <Lock size={18} className="md:w-5 md:h-5 shrink-0 text-amber-500 group-hover:scale-110 transition-transform" />
-                 </div>
-                 <span className="text-sm md:text-[9px] font-medium block text-center leading-tight">Yönetici Paneli</span>
+                 <Archive size={17} />
+                 <span>Arşiv</span>
                </button>
-             </div>
-           ) : (
-             <div className="pt-3 border-t border-slate-800/80 w-full mt-2 flex flex-col gap-1.5">
-               <div className="hidden md:flex px-1 py-0.5 justify-center">
-                 <span className="text-[8px] uppercase tracking-wider text-amber-400 font-bold bg-amber-500/10 px-1 rounded border border-amber-500/20">Yönetim</span>
-               </div>
-               <div className="md:hidden px-3 py-1 flex items-center justify-between">
-                 <span className="text-[10px] uppercase tracking-wider text-amber-400 font-bold">Yönetim Paneli</span>
-                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
-               </div>
 
                <button 
                  onClick={() => { setCurrentView('projects'); setIsMobileNavOpen(false); }} 
-                 className={`p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 transition-all relative rounded-lg md:rounded-none ${currentView === 'projects' ? 'text-amber-500 bg-slate-800/50' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 md:hover:bg-transparent'}`}
-                 title="Projelerim"
+                 className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${(currentView === 'projects' || currentView === 'template') ? 'bg-slate-800 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-white hover:bg-slate-900'}`}
                >
-                 <FolderOpen size={20} className="md:w-6 md:h-6 shrink-0" />
-                 <span className="text-sm md:text-[10px] font-medium block">Projeler</span>
-                 {currentView === 'projects' && <div className="absolute left-0 top-0 bottom-0 w-1 bg-amber-500 rounded-r hidden md:block"></div>}
+                 <LayoutTemplate size={17} />
+                 <span>Şablonlar & Editör</span>
                </button>
 
                <button 
-                 onClick={() => { setCurrentView('template'); setIsMobileNavOpen(false); }} 
-                 className={`p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 transition-all relative rounded-lg md:rounded-none ${currentView === 'template' ? 'text-amber-500 bg-slate-800/50' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 md:hover:bg-transparent'}`}
-                 title="Şablon Tasarımı"
+                 onClick={() => { setCurrentView('companies'); setIsMobileNavOpen(false); }} 
+                 className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${currentView === 'companies' ? 'bg-slate-800 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-white hover:bg-slate-900'}`}
                >
-                 <LayoutTemplate size={20} className="md:w-6 md:h-6 shrink-0" />
-                 <span className="text-sm md:text-[10px] font-medium block">Şablon</span>
-                 {currentView === 'template' && <div className="absolute left-0 top-0 bottom-0 w-1 bg-amber-500 rounded-r hidden md:block"></div>}
+                 <Link2 size={17} />
+                 <span>Firmalar & Eşleştirme</span>
+               </button>
+
+               <button 
+                 onClick={() => { setCurrentView('signatures'); setIsMobileNavOpen(false); }} 
+                 className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${currentView === 'signatures' ? 'bg-slate-800 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-white hover:bg-slate-900'}`}
+               >
+                 <PenLine size={17} />
+                 <span>İmzalar</span>
                </button>
 
                <button 
                  onClick={() => { setCurrentView('settings'); setIsMobileNavOpen(false); }} 
-                 className={`p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 transition-all relative rounded-lg md:rounded-none ${currentView === 'settings' ? 'text-amber-500 bg-slate-800/50' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 md:hover:bg-transparent'}`}
-                 title="Ayarlar & Varlıklar"
+                 className={`px-3 py-2.5 w-full flex items-center gap-2.5 rounded-xl text-xs font-semibold transition-all ${currentView === 'settings' ? 'bg-slate-800 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-white hover:bg-slate-900'}`}
                >
-                 <Settings size={20} className="md:w-6 md:h-6 shrink-0" />
-                 <span className="text-sm md:text-[10px] font-medium block">Ayarlar</span>
-                 {currentView === 'settings' && <div className="absolute left-0 top-0 bottom-0 w-1 bg-amber-500 rounded-r hidden md:block"></div>}
+                 <Settings size={17} />
+                 <span>Kullanıcılar & Ayarlar</span>
                </button>
-
-               <button 
-                 onClick={handleAdminLogout} 
-                 className="p-3 md:p-2 w-full flex justify-start md:justify-center md:flex-col items-center gap-3 md:gap-1 text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition-all rounded-lg md:rounded-none mt-2" 
-                 title="Yönetici Oturumunu Kilitle"
-               >
-                 <Lock size={16} className="md:w-5 md:h-5 shrink-0" />
-                 <span className="text-sm md:text-[9px] font-medium block">Kilitle</span>
-               </button>
-             </div>
+             </>
            )}
         </div>
-        <div className="flex flex-col items-center gap-2 pb-2 mt-auto"><a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" className="text-slate-600 hover:text-white transition flex items-center md:block gap-2"><Github size={20} className="md:hidden"/><span className="md:hidden text-xs">GitHub'da Görüntüle</span></a><span className="text-[9px] text-slate-600 font-mono">{APP_VERSION}</span></div>
+
+        {/* Bottom Logout & Version */}
+        <div className="pt-3 border-t border-slate-800 space-y-2">
+          <button
+            type="button"
+            onClick={handleAdminLogout}
+            className="w-full px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-xs font-bold flex items-center justify-center gap-2 transition"
+          >
+            <LogOut size={15} />
+            <span>Çıkış Yap</span>
+          </button>
+          <div className="flex items-center justify-between px-2 text-[10px] text-slate-600 font-mono">
+            <span>ProCertify</span>
+            <span>{APP_VERSION}</span>
+          </div>
+        </div>
       </div>
 
       {/* MAIN CONTENT AREA */}
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
+
+        {/* VIEW: QUEUE (BEKLEYEN EVRAKLAR AÇILIŞ EKRANI) */}
+        {currentView === 'queue' && (
+          <TetkikQueueModal
+            inline={true}
+            isOpen={true}
+            onClose={() => {}}
+            queue={tetkikQueue}
+            loading={isLoadingQueue}
+            onRefresh={loadTetkikQueue}
+            onSelectForCertificate={handleSelectQueueItemForCertificate}
+            companies={companies}
+            companyMappings={tetkikCompanyMappings}
+            onSaveCompanyMappings={handleSaveTetkikCompanyMappings}
+            isAdmin={isAdmin}
+            expiringSoonCount={expiringSoonCount}
+            onNavigateToValidity={() => setCurrentView('validity')}
+          />
+        )}
+
+        {/* VIEW: VALIDITY TRACKER (GEÇERLİLİK TAKİBİ) */}
+        {currentView === 'validity' && (
+          <ValidityTrackerView
+            getApiUrl={getApiUrl}
+            token={authSession.token}
+            isAdmin={isAdmin}
+            userName={authSession.name}
+            onItemsLoaded={(list) => setExpiringSoonCount(list.filter(i => i.status === 'EXPIRED' || i.status === 'CRITICAL_30').length)}
+            onEditGroup={handleEditValidityGroup}
+            onDownloadGroup={handleDownloadValidityGroup}
+            renderItemPreview={renderValidityItemPreview}
+          />
+        )}
+
+        {/* VIEW: ARCHIVE (ADMIN) */}
+        {currentView === 'archive' && isAdmin && (
+          <ArchiveView getApiUrl={getApiUrl} token={authSession.token} />
+        )}
+
+        {/* VIEW: COMPANIES & MAPPING (ADMIN) */}
+        {currentView === 'companies' && isAdmin && (
+          <div className="flex-1 flex flex-col bg-slate-900 overflow-hidden">
+            <div className="px-6 pt-5 pb-3 border-b border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div>
+                <h1 className="text-xl font-bold text-white flex items-center gap-2">
+                  <Building className="text-emerald-400" size={22} />
+                  <span>Firmalar & Sevk Eşleştirme</span>
+                </h1>
+                <p className="text-xs text-slate-400 mt-0.5">Sevk firma adlarını Sertifika firmalarıyla eşleştirin veya firma listesini yönetin.</p>
+              </div>
+              <div className="flex flex-wrap bg-slate-900 p-1 rounded-xl border border-slate-800 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCompanyTab('specialist')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${companyTab === 'specialist' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                >
+                  Firma ↔ Uzman Atama
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompanyTab('mapping')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${companyTab === 'mapping' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                >
+                  Sevk ↔ Sertifika Eşleştirme
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompanyTab('list')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${companyTab === 'list' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                >
+                  Sertifika Firma Listesi ({companies.length})
+                </button>
+              </div>
+            </div>
+
+            {companyTab === 'specialist' ? (
+              <FirmSpecialistAssignView getApiUrl={getApiUrl} token={authSession.token} />
+            ) : companyTab === 'mapping' ? (
+              <TetkikQueueModal
+                inline={true}
+                initialSubView="mapping"
+                isOpen={true}
+                onClose={() => {}}
+                queue={tetkikQueue}
+                loading={isLoadingQueue}
+                onRefresh={loadTetkikQueue}
+                onSelectForCertificate={handleSelectQueueItemForCertificate}
+                companies={companies}
+                companyMappings={tetkikCompanyMappings}
+                onSaveCompanyMappings={handleSaveTetkikCompanyMappings}
+                isAdmin={isAdmin}
+              />
+            ) : (
+              <div className="flex-1 overflow-y-auto p-6 md:p-10 custom-scrollbar">
+                <div className="max-w-4xl mx-auto bg-slate-800 rounded-2xl p-6 border border-slate-700">
+                  <div className="flex justify-between items-center mb-6">
+                    <h2 className="text-xl font-semibold flex items-center gap-2 text-white">
+                      <Building className="text-green-500" /> Firma Listesi Yönetimi
+                    </h2>
+                    <span className="text-xs bg-slate-700 px-2 py-1 rounded text-slate-300">Toplam: {companies.length}</span>
+                  </div>
+                  <p className="text-sm text-slate-400 mb-4">Sertifikalarda kullanılacak firma/kurum isimlerini buraya ekleyin. Kısaltma belirlemek için "|" karakterini kullanın (Örn: "Acme Şirketi | Acme").</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold text-slate-500 uppercase">Toplu Ekleme</label>
+                      <textarea 
+                        rows={8} 
+                        value={tempCompanyInput} 
+                        onChange={(e) => setTempCompanyInput(e.target.value)} 
+                        className="w-full bg-slate-900 border border-slate-600 rounded-lg p-3 text-sm text-white focus:border-green-500 outline-none resize-none font-mono" 
+                        placeholder={"Firma Adı | Kısaltma\nÖrnek A.Ş. | Örnek\nSadece İsim"} 
+                      />
+                      <button 
+                        onClick={() => addCompany(tempCompanyInput)} 
+                        className="w-full bg-green-600 hover:bg-green-700 text-white py-2.5 rounded-lg font-medium transition shadow-lg shadow-green-900/20 active:scale-95"
+                      >
+                        Listeye Ekle
+                      </button>
+                    </div>
+                    <div className="space-y-2 flex flex-col h-full">
+                      <div className="flex justify-between items-center mb-1">
+                        <label className="text-xs font-bold text-slate-500 uppercase">Mevcut Liste</label>
+                        {companies.length > 0 && (
+                          <input 
+                            type="text"
+                            value={companySearchQuery}
+                            onChange={(e) => setCompanySearchQuery(e.target.value)}
+                            placeholder="Firma ara..."
+                            className="bg-slate-900 border border-slate-700 rounded px-3 py-1 text-xs text-white placeholder-slate-500 focus:border-green-500 outline-none w-40 md:w-52 transition"
+                          />
+                        )}
+                      </div>
+                      <div className="bg-slate-900/50 rounded-lg border border-slate-700 p-2 flex-1 max-h-[300px] overflow-y-auto custom-scrollbar space-y-1">
+                        {(() => {
+                          const searched = companies.filter(c => 
+                            turkishToLower(c.name).includes(turkishToLower(companySearchQuery)) || 
+                            (c.shortName && turkishToLower(c.shortName).includes(turkishToLower(companySearchQuery)))
+                          );
+                          if (searched.length === 0) {
+                            return (
+                              <div className="text-center py-8 text-slate-500 text-sm italic">
+                                {companies.length === 0 ? "Liste boş." : "Aramayla eşleşen firma bulunamadı."}
+                              </div>
+                            );
+                          }
+                          return searched.map((company, idx) => (
+                            <div key={idx} className="flex justify-between items-center p-2 bg-slate-800 rounded group hover:bg-slate-700 transition">
+                              <div className="flex flex-col truncate pr-2">
+                                <span className="text-sm text-slate-200">{company.name}</span>
+                                {company.shortName !== company.name && (
+                                  <span className="text-[10px] text-slate-500 font-mono">Kısaltma: {company.shortName}</span>
+                                )}
+                              </div>
+                              <button 
+                                onClick={() => removeCompany(company.id)} 
+                                className="text-slate-500 hover:text-red-500 p-1 opacity-60 group-hover:opacity-100 transition"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          ));
+                        })()}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* VIEW: SIGNATURES (ADMIN) */}
+        {currentView === 'signatures' && isAdmin && (
+          <SignaturesManagerView
+            signatures={signatures}
+            onSaveSignature={handleSaveSignature}
+            onDeleteSignature={deleteSignature}
+            onBulkUpload={handleSignatureUpload}
+            onOpenSignaturePad={() => setShowSignaturePad(true)}
+          />
+        )}
         
         {/* VIEW: PROJECTS LIST */}
         {currentView === 'projects' && (
@@ -2429,7 +3343,7 @@ const App = () => {
                   </div>
               </div>
               <div ref={editorContainerRef} className="flex-1 overflow-hidden relative flex items-center justify-center p-4 md:p-10 bg-dots-pattern" style={{ backgroundImage: 'radial-gradient(#1e293b 1px, transparent 1px)', backgroundSize: '20px 20px' }}>
-                <CanvasEditor elements={currentSideElements} width={activeProject.width} height={activeProject.height} bgUrl={currentSideBg} selectedId={selectedId} onSelect={setSelectedId} onUpdateElement={updateElement} onDeleteElement={deleteElement} scale={scale} />
+                <CanvasEditor elements={currentSideElements} width={activeProject.width} height={activeProject.height} bgUrl={currentSideBg} selectedId={selectedId} onSelect={setSelectedId} onUpdateElement={updateElement} onDeleteElement={deleteElement} scale={scale} signatures={signatures} />
               </div>
               {showSigPermissions && selectedElement && selectedElement.type === ElementType.SIGNATURE && (
                   <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
@@ -2467,31 +3381,25 @@ const App = () => {
         )}
 
         {/* VIEW: SETTINGS */}
-        {currentView === 'settings' && (
+        {currentView === 'settings' && isAdmin && (
           <div className="flex-1 bg-slate-900 p-4 md:p-10 overflow-y-auto custom-scrollbar">
-             <div className="max-w-4xl mx-auto space-y-8">
+             <div className="max-w-5xl mx-auto space-y-8">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
-                    <h1 className="text-3xl font-bold mb-2 text-white">Ayarlar & Varlıklar</h1>
-                    <p className="text-slate-400">Uygulama genel ayarları ve varlık yönetimi.</p>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <button 
-                      onClick={() => setCurrentView('fill')} 
-                      className="bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 hover:border-amber-500/50 px-4 py-2 rounded-lg flex items-center gap-2 font-medium text-sm transition"
-                      title="Sertifika Doldurma Ekranına Dön"
-                    >
-                      <PenTool size={16} /> Doldur Moduna Dön
-                    </button>
-                    <button 
-                      onClick={handleAdminLogout} 
-                      className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-3.5 py-2 rounded-lg flex items-center gap-2 font-medium text-sm transition"
-                      title="Yönetici Oturumunu Kilitle"
-                    >
-                      <Lock size={16} /> Oturumu Kilitle
-                    </button>
+                    <h1 className="text-3xl font-bold mb-2 text-white">Kullanıcılar, Kurallar & Ayarlar</h1>
+                    <p className="text-slate-400 text-sm">İSG Uzmanı girişleri, WhatsApp OTP ayarları, sistem kilitli geçerlilik kuralları ve genel ayarlar.</p>
                   </div>
                 </div>
+
+                <UsersAndRulesPanel
+                  getApiUrl={getApiUrl}
+                  token={authSession.token}
+                  projects={projects}
+                  onUpdateProjectRule={(projectId: string, rule: ValidityRule) => {
+                    setProjects(prev => prev.map(p => (p.id === projectId ? { ...p, validityRule: rule } : p)));
+                  }}
+                />
+
                 <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
                   <h2 className="text-xl font-semibold flex items-center gap-2 text-white mb-6">
                     <FileText className="text-blue-500" /> Aktif Proje Yönetimi
@@ -2505,119 +3413,9 @@ const App = () => {
                       className="w-full bg-slate-900 border border-slate-600 rounded-lg p-3 text-white focus:border-amber-500 outline-none" 
                     />
                     <p className="text-[10px] text-slate-500 mt-2">
-                      Projeyi silmek için <button onClick={() => setCurrentView('projects')} className="text-amber-500 hover:underline">Projeler</button> sayfasına gidiniz.
+                      Projeyi silmek için <button onClick={() => setCurrentView('projects')} className="text-amber-500 hover:underline">Şablonlar</button> sayfasına gidiniz.
                     </p>
                   </div>
-                </div>
-
-                <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
-                  <div className="flex justify-between items-center mb-6">
-                    <h2 className="text-xl font-semibold flex items-center gap-2 text-white">
-                      <Building className="text-green-500" /> Firma Listesi Yönetimi
-                    </h2>
-                    <span className="text-xs bg-slate-700 px-2 py-1 rounded text-slate-300">Toplam: {companies.length}</span>
-                  </div>
-                  <p className="text-sm text-slate-400 mb-4">Sertifikalarda kullanılacak firma/kurum isimlerini buraya ekleyin. Kısaltma belirlemek için "|" karakterini kullanın (Örn: "Acme Şirketi | Acme").</p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div className="space-y-2">
-                      <label className="text-xs font-bold text-slate-500 uppercase">Toplu Ekleme</label>
-                      <textarea 
-                        rows={6} 
-                        value={tempCompanyInput} 
-                        onChange={(e) => setTempCompanyInput(e.target.value)} 
-                        className="w-full bg-slate-900 border border-slate-600 rounded-lg p-3 text-sm text-white focus:border-green-500 outline-none resize-none font-mono" 
-                        placeholder={"Firma Adı | Kısaltma\nÖrnek A.Ş. | Örnek\nSadece İsim"} 
-                      />
-                      <button 
-                        onClick={() => addCompany(tempCompanyInput)} 
-                        className="w-full bg-green-600 hover:bg-green-700 text-white py-2 rounded-lg font-medium transition shadow-lg shadow-green-900/20 active:scale-95"
-                      >
-                        Listeye Ekle
-                      </button>
-                    </div>
-                    <div className="space-y-2 flex flex-col h-full">
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="text-xs font-bold text-slate-500 uppercase">Mevcut Liste</label>
-                        {companies.length > 0 && (
-                          <input 
-                            type="text"
-                            value={companySearchQuery}
-                            onChange={(e) => setCompanySearchQuery(e.target.value)}
-                            placeholder="Firma ara..."
-                            className="bg-slate-900 border border-slate-700 rounded px-3 py-1 text-xs text-white placeholder-slate-500 focus:border-green-500 outline-none w-40 md:w-52 transition"
-                          />
-                        )}
-                      </div>
-                      <div className="bg-slate-900/50 rounded-lg border border-slate-700 p-2 flex-1 max-h-[200px] overflow-y-auto custom-scrollbar space-y-1">
-                        {(() => {
-                          const searched = companies.filter(c => 
-                            turkishToLower(c.name).includes(turkishToLower(companySearchQuery)) || 
-                            (c.shortName && turkishToLower(c.shortName).includes(turkishToLower(companySearchQuery)))
-                          );
-                          if (searched.length === 0) {
-                            return (
-                              <div className="text-center py-8 text-slate-500 text-sm italic">
-                                {companies.length === 0 ? "Liste boş." : "Aramayla eşleşen firma bulunamadı."}
-                              </div>
-                            );
-                          }
-                          return searched.map((company, idx) => (
-                            <div key={idx} className="flex justify-between items-center p-2 bg-slate-800 rounded group hover:bg-slate-700 transition">
-                              <div className="flex flex-col truncate pr-2">
-                                <span className="text-sm text-slate-200">{company.name}</span>
-                                {company.shortName !== company.name && (
-                                  <span className="text-[10px] text-slate-500 font-mono">Kısaltma: {company.shortName}</span>
-                                )}
-                              </div>
-                              <button 
-                                onClick={() => removeCompany(company.id)} 
-                                className="text-slate-500 hover:text-red-500 p-1 opacity-60 group-hover:opacity-100 transition"
-                              >
-                                <Trash2 size={14} />
-                              </button>
-                            </div>
-                          ));
-                        })()}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
-                    <div className="flex justify-between items-center mb-6">
-                        <h2 className="text-xl font-semibold flex items-center gap-2 text-white"><PenTool className="text-amber-500" /> Kayıtlı İmzalar</h2>
-                        <div className="flex gap-2">
-                            <button onClick={() => setShowSignaturePad(true)} className="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 font-medium transition shadow-sm border border-slate-600"><PenLine size={18} /> İmza Çiz</button>
-                            <label className="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-lg cursor-pointer flex items-center gap-2 font-medium transition shadow-lg shadow-amber-900/20 active:scale-95 transform">
-                                <Plus size={18} /> İmza Yükle
-                                <input type="file" accept="image/*" multiple className="hidden" onChange={handleSignatureUpload} />
-                            </label>
-                        </div>
-                    </div>
-                    {signatures.length === 0 ? (
-                        <div className="text-center py-10 border-2 border-dashed border-slate-700 rounded-xl bg-slate-800/50">
-                            <Upload className="mx-auto text-slate-600 mb-4" size={40} />
-                            <p className="text-slate-500 text-sm">Henüz hiç imza yüklenmemiş.</p>
-                        </div>
-                    ) : (
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                            {signatures.map(sig => (
-                                <div key={sig.id} className="group relative bg-white rounded-xl p-4 flex flex-col items-center justify-between min-h-[160px] shadow-sm border border-slate-600 transition hover:border-amber-500/50 overflow-hidden">
-                                    <div className="h-16 w-full flex items-center justify-center mb-2 z-10 relative">
-                                        <img src={sig.url} alt={sig.name} className="max-h-full max-w-full object-contain" />
-                                    </div>
-                                    <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition flex items-center justify-center backdrop-blur-sm z-20">
-                                        <button onClick={() => deleteSignature(sig.id)} className="bg-red-500 p-2 rounded-full text-white hover:bg-red-600 shadow-lg transform active:scale-95 transition">
-                                            <Trash2 size={20} />
-                                        </button>
-                                    </div>
-                                    <div className="w-full bg-slate-900 rounded-lg p-2 border border-slate-700 z-10 relative">
-                                        <span className="text-[10px] text-white truncate block text-center mb-1">{sig.name}</span>
-                                        
-                                    </div>
-                                </div>
-                            ))}
-                        </div>
-                    )}
                 </div>
                 <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
                     <div className="flex justify-between items-center mb-6">
@@ -3177,7 +3975,26 @@ const App = () => {
                  )}
 
                  <div className="hidden md:block">
-                    <div className="p-6 border-t border-slate-700 bg-slate-900 shrink-0 select-none space-y-4">
+                    <div className="p-5 border-t border-slate-700 bg-slate-900 shrink-0 select-none space-y-3">
+                       {/* SİSTEM KİLİTLİ GEÇERLİLİK BİLGİSİ */}
+                       {fillValidityPreviews.length > 0 && (
+                         <div className="bg-slate-950/90 border border-amber-500/30 rounded-xl p-3 space-y-1.5">
+                           <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                             <span className="flex items-center gap-1"><Lock size={11} /> Geçerlilik Tarihi (Kilitli)</span>
+                             <span className="text-slate-400 normal-case font-medium">{fillValidityPreviews[0]?.hazardClass}</span>
+                           </div>
+                           <div className="space-y-1">
+                             {fillValidityPreviews.map(v => (
+                               <div key={v.projectId} className="flex items-center justify-between text-[11px]">
+                                 <span className="text-slate-300 truncate pr-2">{v.projectName}</span>
+                                 <span className="font-mono font-bold text-emerald-300 shrink-0">
+                                   {v.validUntilDisplay ? `${v.validUntilDisplay} (${v.validityYears} yıl)` : 'Takip Dışı'}
+                                 </span>
+                               </div>
+                             ))}
+                           </div>
+                         </div>
+                       )}
                        {/* EXPORT MODE TOGGLE */}
                        {selectedFillProjectIds.length > 1 && (
                            <div className="flex bg-slate-800 p-1 rounded-lg border border-slate-700">
@@ -3253,7 +4070,7 @@ const App = () => {
                     return (
                         <div key={p.id} onClick={() => { if (hasBack) { togglePreviewSide(p.id); } }} className={`relative group transition-all duration-300 ${hasBack ? 'cursor-pointer' : 'cursor-default'}`}>
                             <div className="absolute -top-3 left-4 z-10 flex gap-2 select-none"><span className="bg-slate-800 text-white text-xs px-3 py-1 rounded-full border border-slate-700 shadow-lg font-bold">{p.name}</span><span className={`text-xs px-2 py-1 rounded-full border shadow-lg font-bold flex items-center gap-1 ${side === 'front' ? 'bg-blue-900/80 text-blue-200 border-blue-700' : 'bg-purple-900/80 text-purple-200 border-purple-700'}`}>{side === 'front' ? 'ÖN YÜZ' : 'ARKA YÜZ'}</span>{hasBack && (<span className="bg-slate-700 text-slate-300 text-[10px] px-2 py-1 rounded-full border border-slate-600 flex items-center gap-1 group-hover:bg-amber-600 group-hover:text-white transition-colors"><RotateCcw size={10} /> Çevir</span>)}</div>
-                            <div className={`rounded-lg overflow-hidden border-4 shadow-2xl transition-colors ${activeProjectId === p.id ? 'border-amber-500/50' : 'border-slate-800'} ${hasBack ? 'hover:border-slate-600' : ''}`}><CanvasEditor elements={getPreviewElements(p, side)} width={p.width} height={p.height} bgUrl={activeSideData?.bgUrl || ''} selectedId={null} onSelect={() => {}} onUpdateElement={() => {}} onDeleteElement={() => {}} scale={calcScale} readOnly={true} /></div>
+                            <div className={`rounded-lg overflow-hidden border-4 shadow-2xl transition-colors ${activeProjectId === p.id ? 'border-amber-500/50' : 'border-slate-800'} ${hasBack ? 'hover:border-slate-600' : ''}`}><CanvasEditor elements={getPreviewElements(p, side)} width={p.width} height={p.height} bgUrl={activeSideData?.bgUrl || ''} selectedId={null} onSelect={() => {}} onUpdateElement={() => {}} onDeleteElement={() => {}} scale={calcScale} readOnly={true} signatures={signatures} /></div>
                         </div>
                     );
   })}
@@ -3266,77 +4083,44 @@ const App = () => {
       </div>
       {showSignaturePad && (<SignaturePad onSave={handleSignatureDrawSave} onClose={() => setShowSignaturePad(false)} />)}
 
-      {/* ADMIN PASSWORD MODAL */}
-      {showAdminLoginModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl p-6 sm:p-8 w-full max-w-sm shadow-2xl relative select-none">
-            <button 
-              onClick={() => setShowAdminLoginModal(false)}
-              className="absolute top-4 right-4 p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
-              title="Kapat"
-            >
-              <X size={18} />
-            </button>
-
-            <div className="flex flex-col items-center text-center mb-6">
-              <div className="w-14 h-14 bg-gradient-to-br from-amber-500 to-amber-700 rounded-2xl flex items-center justify-center shadow-lg shadow-amber-900/40 mb-3">
-                <Lock className="text-white" size={26} />
-              </div>
-              <h3 className="text-xl font-bold text-white">Yönetici Girişi</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-[260px]">
-                Projeler, Şablon Tasarımı ve Ayarlar için şifrenizi girin.
-              </p>
+      {/* Aktif Bekleme Listesi Çalışanı Bilgilendirme Şeridi */}
+      {activeQueueItem && (
+        <div className="fixed bottom-4 right-4 z-[95] bg-blue-950/95 border border-blue-500/60 text-white px-4 py-2.5 rounded-xl shadow-2xl flex items-center gap-3 max-w-md backdrop-blur-md">
+          <div className="min-w-0">
+            <div className="text-[10px] uppercase tracking-wider text-blue-300 font-bold">
+              Bekleme Listesi Aktif Kayıt
             </div>
-
-            <form onSubmit={handleAdminLoginSubmit} className="space-y-4">
-              <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1.5">Şifre</label>
-                <div className="relative">
-                  <input 
-                    type={showAdminPassword ? "text" : "password"} 
-                    value={adminPasswordInput}
-                    onChange={(e) => setAdminPasswordInput(e.target.value)}
-                    placeholder="Şifrenizi girin..."
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-4 pr-11 py-3 text-white placeholder-slate-600 focus:outline-none focus:border-amber-500 transition text-sm shadow-inner"
-                    autoFocus
-                  />
-                  <button 
-                    type="button" 
-                    onClick={() => setShowAdminPassword(!showAdminPassword)} 
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-1 transition"
-                  >
-                    {showAdminPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </div>
-
-              {adminLoginError && (
-                <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-red-400 text-xs flex items-center gap-2">
-                  <AlertCircle size={15} className="shrink-0" />
-                  <span>{adminLoginError}</span>
-                </div>
-              )}
-
-              <div className="flex gap-2.5 pt-1">
-                <button 
-                  type="button" 
-                  onClick={() => setShowAdminLoginModal(false)}
-                  className="flex-1 py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl text-sm transition"
-                >
-                  İptal
-                </button>
-                <button 
-                  type="submit" 
-                  disabled={isAdminLoggingIn}
-                  className="flex-1 py-3 px-4 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-lg shadow-amber-900/20 transition active:scale-95 flex items-center justify-center gap-2"
-                >
-                  {isAdminLoggingIn ? 'Kontrol...' : 'Giriş Yap'}
-                </button>
-              </div>
-            </form>
+            <div className="text-xs font-bold truncate">
+              {activeQueueItem.fullName} ({activeQueueItem.tcNo})
+            </div>
+            <div className="text-[10px] text-slate-300 truncate">
+              Sertifika kaydedilince otomatik "Tamamlandı" olur
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setActiveQueueItem(null)}
+            className="p-1 rounded-lg hover:bg-blue-800 text-blue-300 hover:text-white shrink-0"
+            title="Aktif kaydı temizle"
+          >
+            <X size={16} />
+          </button>
         </div>
       )}
+
+      {/* Sevk & Sertifika Bekleme Listesi Modalı (Opsiyonel) */}
+      <TetkikQueueModal
+        isOpen={isQueueModalOpen}
+        onClose={() => setIsQueueModalOpen(false)}
+        queue={tetkikQueue}
+        loading={isLoadingQueue}
+        onRefresh={loadTetkikQueue}
+        onSelectForCertificate={handleSelectQueueItemForCertificate}
+        companies={companies}
+        companyMappings={tetkikCompanyMappings}
+        onSaveCompanyMappings={handleSaveTetkikCompanyMappings}
+        isAdmin={isAdmin}
+      />
     </div>
   );
 };

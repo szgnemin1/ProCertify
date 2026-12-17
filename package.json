@@ -3,12 +3,12 @@
   "private": true,
   "version": "1.7.3",
   "description": "Profesyonel Sertifika Tasarım ve Toplu Üretim Aracı",
-  "main": "main.js",
   "homepage": "./",
   "author": {
-    "name": "ProCertify Team",
-    "email": "info@procertify.com"
+    "name": "Mehmet Emin Sezgin",
+    "email": "m.e.sezgin04@gmail.com"
   },
+  "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/szgnemin1/ProCertify.git"

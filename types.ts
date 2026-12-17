@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 export enum ElementType {
   TEXT = 'TEXT',
   IMAGE = 'IMAGE',
@@ -56,6 +57,27 @@ export interface BackgroundVariant {
   bgUrl: string;
 }
 
+export interface ValidityRule {
+  mode: 'hazard_based' | 'fixed_years' | 'none';
+  fixedYears?: number;
+  azTehlikeliYears?: number;
+  tehlikeliYears?: number;
+  cokTehlikeliYears?: number;
+}
+
+export interface SpecialistUserConfig {
+  name: string;
+  password?: string;
+  phone?: string;
+  isActive?: boolean;
+}
+
+export interface AuthSession {
+  role: 'admin' | 'user';
+  name: string;
+  token: string;
+}
+
 export interface CertificateProject {
   id: string;
   name: string;
@@ -70,6 +92,7 @@ export interface CertificateProject {
   createdAt: number;
   filenamePattern?: string; 
   isActive?: boolean; // When false, project is inactive and hidden from the certificate issuance list
+  validityRule?: ValidityRule;
 }
 
 export interface Company {
@@ -88,9 +111,17 @@ export interface CertificateTemplate {
   height: number;
 }
 
+export type SignatureCategory = 'doctor' | 'specialist' | 'company';
+
 export interface SavedSignature {
   id: string;
   name: string;
   url: string;
   mappedFolder?: string;
+  category?: SignatureCategory;
+  captionText?: string;
+  captionFontSize?: number;
+  captionColor?: string;
+  signatureScale?: number;
+  signatureOffsetY?: number;
 }

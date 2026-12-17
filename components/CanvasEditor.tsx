@@ -1,7 +1,9 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 import React, { useRef, useState, useEffect } from 'react';
-import { CanvasElement, ElementType } from '../types';
+import { CanvasElement, ElementType, SavedSignature } from '../types';
 import { Trash2, Maximize2, List, Check, Move } from 'lucide-react';
 import QRCode from 'qrcode';
+import { CompositeSignatureBox } from './SignaturesManagerView';
 
 interface CanvasEditorProps {
   elements: CanvasElement[];
@@ -14,6 +16,7 @@ interface CanvasEditorProps {
   onDeleteElement: (id: string) => void;
   scale: number;
   readOnly?: boolean;
+  signatures?: SavedSignature[];
 }
 
 const CanvasEditor: React.FC<CanvasEditorProps> = ({
@@ -26,7 +29,8 @@ const CanvasEditor: React.FC<CanvasEditorProps> = ({
   onUpdateElement,
   onDeleteElement,
   scale,
-  readOnly = false
+  readOnly = false,
+  signatures = []
 }) => {
   const canvasRef = useRef<HTMLDivElement>(null);
   
@@ -467,13 +471,19 @@ const CanvasEditor: React.FC<CanvasEditorProps> = ({
                 </div>
             )}
 
-            {el.type === ElementType.SIGNATURE && (
+            {el.type === ElementType.SIGNATURE && (() => {
+                const matchedSig = el.content ? signatures.find(s => s.url === el.content) : undefined;
+                return (
                 <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   {el.content && el.content.startsWith('data:image') ? (
-                     <img 
-                     src={el.content} 
-                     alt="Signature" 
-                     className="pointer-events-none select-none w-full h-full object-contain"
+                     <CompositeSignatureBox
+                       url={el.content}
+                       alt={matchedSig?.name || 'Signature'}
+                       captionText={matchedSig?.captionText}
+                       captionFontSize={matchedSig?.captionFontSize}
+                       captionColor={matchedSig?.captionColor}
+                       signatureScale={matchedSig?.signatureScale}
+                       signatureOffsetY={matchedSig?.signatureOffsetY}
                      />
                   ) : (
                     <div 
@@ -494,7 +504,8 @@ const CanvasEditor: React.FC<CanvasEditorProps> = ({
                     </div>
                   )}
                 </div>
-            )}
+                );
+            })()}
 
             {el.type === ElementType.IMAGE && (
                 <img 

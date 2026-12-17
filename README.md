@@ -100,6 +100,11 @@ npm run vps:start
 ```
 > Varsayılan olarak `5555` veya Ortam (ENV) portunda ayağa kalkar. Tüm yedeklemeler kök dizindeki `data.json` dosyasına yazılır.
 
-## 📄 Lisans
+## Lisans ve Telif Hakkı
 
-Bu proje MIT Lisansı altında sunulmuştur.
+Bu yazılımın tüm fikri ve mali hakları **Mehmet Emin Sezgin (`szgn_emin`, `m.e.sezgin04@gmail.com`)** tarafına aittir ve **[PolyForm Noncommercial License 1.0.0](LICENSE)** koşulları altında açık kaynak olarak yayınlanmaktadır.
+
+> **TİCARİ SATIŞ VE SİSTEME DAHİL EDEREK PAZARLAMA YASAĞI:**
+> Kaynak kodları incelenebilir ve yazarın yazılı izni kapsamındaki ticari olmayan / yetkili kurum içi amaçlarla kullanılabilir. Ancak bu yazılımın, kaynak kodlarının veya türevlerinin **yazılı izin olmaksızın satılması, kiralanması, ücretli SaaS/hizmet olarak sunulması ya da başka bir sisteme dahil edilerek para karşılığı satılması KESİNLİKLE YASAKTIR.**
+
+<sub>Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) &lt;m.e.sezgin04@gmail.com&gt;. Tüm hakları saklıdır.</sub>
