@@ -578,6 +578,36 @@ const App = () => {
     return candidates[0].url;
   };
 
+  const matchVariantByHazardClass = (
+    variants: Array<{ id: string; name: string }> | undefined,
+    hazardClass: string
+  ) => {
+    if (!variants || variants.length === 0) return undefined;
+    const normHazard = normalizeTrMatch(hazardClass || '');
+    if (!normHazard) return undefined;
+    return variants.find(v => {
+      const vn = normalizeTrMatch(v.name || '');
+      if (normHazard.includes('cok')) return vn.includes('cok');
+      if (normHazard.includes('az')) return vn.includes('az');
+      if (normHazard.includes('tehlikeli')) {
+        return vn === 'tehlikeli' || (vn.includes('tehlikeli') && !vn.includes('az') && !vn.includes('cok'));
+      }
+      return false;
+    });
+  };
+
+  const resolveQueueHazardClass = (item: TetkikQueueItem | null, companyNameOverride?: string): string => {
+    if (!item) return '';
+    if (item.hazardClass && item.hazardClass.trim()) return item.hazardClass.trim();
+    const candidates = [item.companyName, companyNameOverride].filter(Boolean) as string[];
+    for (const cName of candidates) {
+      const normC = normalizeTrMatch(cName);
+      const found = tetkikCompaniesMeta.find(c => normalizeTrMatch(c.name) === normC);
+      if (found?.hazardClass) return found.hazardClass;
+    }
+    return '';
+  };
+
   const handleSelectQueueItemForCertificate = (item: TetkikQueueItem) => {
     // 1. Aktif projeler seçili değilse aktif olanları seç
     const activeProjs = projects.filter(p => p.isActive !== false);
@@ -624,22 +654,16 @@ const App = () => {
     }
     const finalCompanyName = mappedName || (matchedComp ? matchedComp.name : (item.companyName || ''));
 
-    // 3. Tehlike sınıfına göre Eğitim Katılım arka yüz varyantını seç
-    const nextBackSelections: Record<string, string> = { ...projectBackSelections };
-    const normHazard = normalizeTrMatch(item.hazardClass || '');
-    if (normHazard) {
-      targetProjs.forEach(proj => {
-        if (proj.backVariants && proj.backVariants.length > 0) {
-          const matchedVariant = proj.backVariants.find(v => {
-            const vn = normalizeTrMatch(v.name);
-            if (normHazard.includes('cok')) return vn.includes('cok');
-            if (normHazard.includes('az')) return vn.includes('az');
-            return vn === 'tehlikeli' || (vn.includes('tehlikeli') && !vn.includes('az') && !vn.includes('cok'));
-          });
-          if (matchedVariant) {
-            nextBackSelections[proj.id] = matchedVariant.id;
-          }
-        }
+    // 3. Tehlike sınıfına göre tüm aktif projelerin ön/arka yüz varyantını otomatik seç
+    const resolvedHazard = resolveQueueHazardClass(item, finalCompanyName);
+    const nextFrontSelections: Record<string, string> = {};
+    const nextBackSelections: Record<string, string> = {};
+    if (resolvedHazard) {
+      activeProjs.forEach(proj => {
+        const matchedFront = matchVariantByHazardClass(proj.frontVariants, resolvedHazard);
+        if (matchedFront) nextFrontSelections[proj.id] = matchedFront.id;
+        const matchedBack = matchVariantByHazardClass(proj.backVariants, resolvedHazard);
+        if (matchedBack) nextBackSelections[proj.id] = matchedBack.id;
       });
     }
 
@@ -694,10 +718,13 @@ const App = () => {
       });
     });
 
+    setProjectFrontSelections(nextFrontSelections);
     setProjectBackSelections(nextBackSelections);
     setFillValues(nextFill);
-    setActiveQueueItem(item);
+    unifiedFieldsRef.current = '';
+    setActiveQueueItem(resolvedHazard && !item.hazardClass ? { ...item, hazardClass: resolvedHazard } : item);
     setIsQueueModalOpen(false);
+    setMobileFillStep(1);
     setCurrentView('fill');
   };
   const [isChatMode, setIsChatMode] = useState(true);
@@ -1321,9 +1348,13 @@ const App = () => {
     }> = {};
     const targetProjects = projects.filter(p => selectedFillProjectIds.includes(p.id));
 
-    // 1. Arka Plan / Tasarım Soruları (Birden fazla arkaplanı olan projeler için doğrudan soru olarak eklenir)
+    // 1. Arka Plan / Tasarım Soruları (Bekleyen evraklardan gelindiyse tehlike sınıfına göre otomatik seçildiğinden sorulmaz)
     targetProjects.forEach(proj => {
-        if (proj.frontVariants && proj.frontVariants.length > 0) {
+        const autoHazard = activeQueueItem ? resolveQueueHazardClass(activeQueueItem) : '';
+        const hasAutoFront = Boolean(activeQueueItem && matchVariantByHazardClass(proj.frontVariants, autoHazard));
+        const hasAutoBack = Boolean(activeQueueItem && matchVariantByHazardClass(proj.backVariants, autoHazard));
+
+        if (proj.frontVariants && proj.frontVariants.length > 0 && !hasAutoFront && !activeQueueItem) {
             const key = `bg_front_${proj.id}`;
             const displayLabel = targetProjects.length > 1 
                 ? `${proj.name} Ön Yüz Tasarımı / Arkaplanı` 
@@ -1343,7 +1374,7 @@ const App = () => {
                 defaultValue: projectFrontSelections[proj.id] || 'DEFAULT'
             };
         }
-        if (proj.backVariants && proj.backVariants.length > 0) {
+        if (proj.backVariants && proj.backVariants.length > 0 && !hasAutoBack && !activeQueueItem) {
             const key = `bg_back_${proj.id}`;
             const displayLabel = targetProjects.length > 1 
                 ? `${proj.name} Arka Yüz Tasarımı / Arkaplanı` 
@@ -1455,7 +1486,40 @@ const App = () => {
         });
       }
     }
-  }, [selectedFillProjectIds, projects]);
+  }, [selectedFillProjectIds, projects, activeQueueItem]);
+
+  useEffect(() => {
+    if (!activeQueueItem) return;
+    const resolvedHazard = resolveQueueHazardClass(activeQueueItem);
+    if (!resolvedHazard) return;
+    const targetProjs = projects.filter(p => selectedFillProjectIds.includes(p.id));
+    if (targetProjs.length === 0) return;
+
+    setProjectFrontSelections(prev => {
+      let changed = false;
+      const next = { ...prev };
+      targetProjs.forEach(proj => {
+        const m = matchVariantByHazardClass(proj.frontVariants, resolvedHazard);
+        if (m && next[proj.id] !== m.id) {
+          next[proj.id] = m.id;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+    setProjectBackSelections(prev => {
+      let changed = false;
+      const next = { ...prev };
+      targetProjs.forEach(proj => {
+        const m = matchVariantByHazardClass(proj.backVariants, resolvedHazard);
+        if (m && next[proj.id] !== m.id) {
+          next[proj.id] = m.id;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [activeQueueItem, selectedFillProjectIds, projects, tetkikCompaniesMeta]);
 
   useEffect(() => {
     if (chatScrollRef.current) {
@@ -3616,17 +3680,16 @@ const App = () => {
               {/* Mobile Steps Navigator */}
               <div className="md:hidden flex bg-slate-950 border-b border-slate-800 shrink-0 select-none z-30">
                   <button onClick={() => setMobileFillStep(0)} className={`flex-1 py-3 text-[10px] sm:text-xs font-bold uppercase tracking-wider border-b-2 transition ${mobileFillStep === 0 ? 'border-amber-500 text-amber-500 bg-amber-500/5' : 'border-transparent text-slate-500 hover:text-slate-300'}`}>1. Sertifikalar</button>
-                  <button onClick={() => setMobileFillStep(1)} className={`flex-1 py-3 text-[10px] sm:text-xs font-bold uppercase tracking-wider border-b-2 transition ${mobileFillStep === 1 ? 'border-amber-500 text-amber-500 bg-amber-500/5' : 'border-transparent text-slate-500 hover:text-slate-300'}`}>2. Veri</button>
-                  <button onClick={() => setMobileFillStep(2)} className={`flex-1 py-3 text-[10px] sm:text-xs font-bold uppercase tracking-wider border-b-2 transition ${mobileFillStep === 2 ? 'border-amber-500 text-amber-500 bg-amber-500/5' : 'border-transparent text-slate-500 hover:text-slate-300'}`}>3. Önizle & İndir</button>
+                  <button onClick={() => setMobileFillStep(1)} className={`flex-1 py-3 text-[10px] sm:text-xs font-bold uppercase tracking-wider border-b-2 transition ${mobileFillStep === 1 ? 'border-amber-500 text-amber-500 bg-amber-500/5' : 'border-transparent text-slate-500 hover:text-slate-300'}`}>2. Veri Girişi & İndir</button>
               </div>
 
               <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
               {/* Pillar 1: Project Selection (Collapsible) */}
-              <div className={`${mobileFillStep === 0 ? 'flex flex-1 w-full md:flex-none' : 'hidden md:flex'} ${isFillSidebarOpen ? 'md:w-48' : 'md:w-0'} bg-slate-950 border-r border-slate-800 flex-col shrink-0 transition-all duration-300 overflow-hidden relative`}>
+              <div className={`${mobileFillStep === 0 ? 'flex flex-1 w-full md:flex-none' : 'hidden md:flex'} ${isFillSidebarOpen ? 'md:w-64' : 'md:w-0'} bg-slate-950 border-r border-slate-800 flex-col shrink-0 transition-all duration-300 overflow-hidden relative`}>
                   <div className="p-4 border-b border-slate-800 bg-slate-900/30 whitespace-nowrap flex justify-between items-center">
                     <h2 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Sertifikalar</h2>
                   </div>
-                  <div className="flex-1 overflow-y-auto p-3 space-y-1 custom-scrollbar min-w-[192px]">
+                  <div className="flex-1 overflow-y-auto p-3 space-y-1 custom-scrollbar min-w-[256px]">
                      {projects.filter(p => p.isActive !== false).length === 0 ? (
                        <div className="text-[11px] text-slate-500 text-center py-8 px-2 space-y-2">
                           <EyeOff size={22} className="mx-auto text-slate-600" />
@@ -3663,17 +3726,24 @@ const App = () => {
               {/* Sidebar Toggle Button */}
               <button 
                 onClick={() => setIsFillSidebarOpen(!isFillSidebarOpen)}
-                className={`hidden md:block absolute top-1/2 -translate-y-1/2 z-50 p-1.5 bg-slate-800 border border-slate-700 text-slate-300 rounded-full shadow-xl hover:text-white transition-all ${isFillSidebarOpen ? 'left-[180px]' : 'left-2'}`}
+                className={`hidden md:block absolute top-1/2 -translate-y-1/2 z-50 p-1.5 bg-slate-800 border border-slate-700 text-slate-300 rounded-full shadow-xl hover:text-white transition-all ${isFillSidebarOpen ? 'left-[244px]' : 'left-2'}`}
               >
                 {isFillSidebarOpen ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}
               </button>
               
-              {/* Pillar 2: Data Entry */}
-              <div className={`${mobileFillStep === 1 ? 'flex flex-1 w-full md:flex-none' : 'hidden md:flex'} md:w-[360px] bg-slate-800 border-r border-slate-700 flex-col z-20 overflow-hidden shadow-2xl shrink-0`}>
-                 <div className="p-5 border-b border-slate-700 bg-slate-900 shrink-0 flex justify-between items-center">
+              {/* Pillar 2: Data Entry (Full Remaining Width) */}
+              <div className={`${mobileFillStep === 1 ? 'flex flex-1 w-full' : 'hidden md:flex'} flex-1 min-w-0 bg-slate-800 flex-col z-20 overflow-hidden shadow-2xl`}>
+                 <div className="p-5 border-b border-slate-700 bg-slate-900 shrink-0 flex justify-between items-center gap-3 flex-wrap">
                    <div>
                      <h2 className="text-lg font-bold text-white leading-tight">Veri Girişi</h2>
-                     <p className="text-[10px] text-slate-400 mt-0.5">Seçili {selectedFillProjectIds.length} sertifikayı doldurun.</p>
+                     <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                       <p className="text-[10px] text-slate-400">Seçili {selectedFillProjectIds.length} sertifikayı doldurun.</p>
+                       {activeQueueItem && (
+                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                           <Check size={10} /> Arka plan otomatik seçildi: {resolveQueueHazardClass(activeQueueItem) || 'Varsayılan'}
+                         </span>
+                       )}
+                     </div>
                    </div>
                    <button onClick={() => setIsChatMode(!isChatMode)} className="text-[10px] text-amber-500 hover:text-amber-400 flex items-center gap-1.5 transition bg-amber-500/10 px-3 py-1.5 rounded-full border border-amber-500/20 font-bold uppercase tracking-tight">
                      {isChatMode ? <><List size={12}/> Form</> : <><MessageSquare size={12}/> Sohbet</>}
@@ -3989,8 +4059,9 @@ const App = () => {
                    </div>
                  )}
 
-                 <div className="hidden md:block">
-                    <div className="p-5 border-t border-slate-700 bg-slate-900 shrink-0 select-none space-y-3">
+                 <div className="block">
+                    <div className="p-4 md:p-5 border-t border-slate-700 bg-slate-900 shrink-0 select-none">
+                       <div className="max-w-3xl mx-auto w-full space-y-3">
                        {/* SİSTEM KİLİTLİ GEÇERLİLİK BİLGİSİ */}
                        {fillValidityPreviews.length > 0 && (
                          <div className="bg-slate-950/90 border border-amber-500/30 rounded-xl p-3 space-y-1.5">
@@ -4030,8 +4101,8 @@ const App = () => {
 
                        <button 
                          onClick={exportPDF}
-                         disabled={isGenerating}
-                         className={`w-full py-4 bg-green-600 hover:bg-green-500 text-white rounded-xl font-bold shadow-lg shadow-green-900/20 flex items-center justify-center gap-2 transition active:scale-95 transform ${isGenerating ? 'opacity-70 cursor-wait' : ''}`}
+                         disabled={isGenerating || selectedFillProjectIds.length === 0}
+                         className={`w-full py-4 bg-green-600 hover:bg-green-500 text-white rounded-xl font-bold shadow-lg shadow-green-900/20 flex items-center justify-center gap-2 transition active:scale-95 transform ${isGenerating ? 'opacity-70 cursor-wait' : ''} ${selectedFillProjectIds.length === 0 ? 'opacity-50 cursor-not-allowed' : ''}`}
                        >
                          {isGenerating ? (
                              <div className="flex items-center gap-2">
@@ -4047,50 +4118,9 @@ const App = () => {
                        {exportMode === 'separate' && selectedFillProjectIds.length > 1 && (
                            <p className="text-[10px] text-slate-500 text-center">Seçilen klasöre tüm sertifikalar ayrı ayrı kaydedilecektir.</p>
                        )}
+                       </div>
                     </div>
                  </div>
-              </div>
-
-              {/* LIST PREVIEW MODE */}
-              <div className={`${mobileFillStep === 2 ? 'flex w-full' : 'hidden md:flex'} flex-1 bg-[#0b0f19] overflow-auto p-4 md:p-10 flex-col items-center gap-6 md:gap-10 custom-scrollbar relative pb-32`}>
-                <div className="md:hidden w-full max-w-md mx-auto mb-4 relative z-20">
-                     <div className="p-4 border border-slate-700 bg-slate-900 rounded-xl select-none space-y-4 shadow-xl">
-                       {selectedFillProjectIds.length > 1 && (
-                           <div className="flex bg-slate-800 p-1 rounded-lg border border-slate-700">
-                               <button onClick={() => setExportMode('single')} className={`flex-1 flex items-center justify-center gap-2 py-2 rounded text-[10px] font-medium transition ${exportMode === 'single' ? 'bg-slate-700 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}><FileStack size={14} /> Tek Dosya</button>
-                               <button onClick={() => setExportMode('separate')} className={`flex-1 flex items-center justify-center gap-2 py-2 rounded text-[10px] font-medium transition ${exportMode === 'separate' ? 'bg-slate-700 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}><Files size={14} /> Ayrı Dosyalar</button>
-                           </div>
-                       )}
-                       <button onClick={exportPDF} disabled={isGenerating || selectedFillProjectIds.length === 0} className={`w-full py-3 bg-green-600 hover:bg-green-500 text-white rounded-xl font-bold shadow-lg shadow-green-900/20 flex items-center justify-center gap-2 transition active:scale-95 transform ${isGenerating ? 'opacity-70 cursor-wait' : ''} ${selectedFillProjectIds.length === 0 ? 'opacity-50 cursor-not-allowed' : ''}`}>
-                         {isGenerating ? (<div className="flex items-center gap-2"><div className="animate-spin h-5 w-5 border-2 border-white border-t-transparent rounded-full" />{progress > 0 && <span className="text-xs">{progress}%</span>}</div>) : (<Download size={22} />)}
-                         {isGenerating ? 'Kaydediliyor...' : `BİLGİSAYARA İNDİR (${selectedFillProjectIds.length})`}
-                       </button>
-
-                    </div>
-                </div>
-
-                {selectedFillProjectIds.length > 0 && (
-                    <div className="text-slate-500 text-sm mb-4 select-none whitespace-nowrap">
-                        Önizleme ({selectedFillProjectIds.length} Proje). Arka yüzü olan kartları çevirmek için üzerine tıklayın.
-                    </div>
-                )}
-                <div className="flex flex-col items-center gap-10 min-w-max">
-                  {projects.filter(p => selectedFillProjectIds.includes(p.id)).map(p => {
-                    const side = previewSides[p.id] || 'front';
-                    const activeBack = getActiveSideData(p, 'back', true);
-                    const hasBack = activeBack && (activeBack.bgUrl || activeBack.elements.length > 0);
-                    const previewWidth = 700; 
-                    const calcScale = previewWidth / p.width;
-                    const activeSideData = getActiveSideData(p, side, true);
-                    return (
-                        <div key={p.id} onClick={() => { if (hasBack) { togglePreviewSide(p.id); } }} className={`relative group transition-all duration-300 ${hasBack ? 'cursor-pointer' : 'cursor-default'}`}>
-                            <div className="absolute -top-3 left-4 z-10 flex gap-2 select-none"><span className="bg-slate-800 text-white text-xs px-3 py-1 rounded-full border border-slate-700 shadow-lg font-bold">{p.name}</span><span className={`text-xs px-2 py-1 rounded-full border shadow-lg font-bold flex items-center gap-1 ${side === 'front' ? 'bg-blue-900/80 text-blue-200 border-blue-700' : 'bg-purple-900/80 text-purple-200 border-purple-700'}`}>{side === 'front' ? 'ÖN YÜZ' : 'ARKA YÜZ'}</span>{hasBack && (<span className="bg-slate-700 text-slate-300 text-[10px] px-2 py-1 rounded-full border border-slate-600 flex items-center gap-1 group-hover:bg-amber-600 group-hover:text-white transition-colors"><RotateCcw size={10} /> Çevir</span>)}</div>
-                            <div className={`rounded-lg overflow-hidden border-4 shadow-2xl transition-colors ${activeProjectId === p.id ? 'border-amber-500/50' : 'border-slate-800'} ${hasBack ? 'hover:border-slate-600' : ''}`}><CanvasEditor elements={getPreviewElements(p, side)} width={p.width} height={p.height} bgUrl={activeSideData?.bgUrl || ''} selectedId={null} onSelect={() => {}} onUpdateElement={() => {}} onDeleteElement={() => {}} scale={calcScale} readOnly={true} signatures={signatures} /></div>
-                        </div>
-                    );
-  })}
-                </div>
-                {selectedFillProjectIds.length === 0 && (<div className="flex flex-col items-center justify-center h-full text-slate-500 select-none"><LayoutTemplate size={48} className="mb-4 opacity-20" /><p>Önizleme için soldan proje seçiniz.</p></div>)}
               </div>
             </div>
            </div>
