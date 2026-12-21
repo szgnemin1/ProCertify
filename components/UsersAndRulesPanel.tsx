@@ -69,8 +69,13 @@ export const UsersAndRulesPanel: React.FC<UsersAndRulesPanelProps> = ({
         setSpecialists(Array.isArray(data.specialists) ? data.specialists : []);
         setTetkikCompanies(Array.isArray(data.companies) ? data.companies : []);
         setSpecialistUsers(data.specialistUsers || {});
+        setUserSaveErr('');
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        setUserSaveErr(errData.error || 'Kullanıcı listesi sunucudan alınamadı.');
       }
     } catch (_) {
+      setUserSaveErr('Kullanıcı listesi sunucudan alınamadı.');
     } finally {
       setLoading(false);
     }
@@ -92,21 +97,47 @@ export const UsersAndRulesPanel: React.FC<UsersAndRulesPanelProps> = ({
     }));
   };
 
-  const handleAddUser = () => {
+  const handleAddUser = async () => {
     const clean = newUserName.replace(/\s+/g, ' ').trim().toLocaleUpperCase('tr-TR');
-    if (!clean) return;
+    if (!clean || savingUsers) return;
     if (specialists.some(s => normalizeTrText(s) === normalizeTrText(clean))) {
       setUserSaveErr(`"${clean}" zaten kullanıcı listesinde mevcut.`);
       return;
     }
     const nextList = [...specialists, clean].sort((a, b) => a.localeCompare(b, 'tr'));
-    setSpecialists(nextList);
-    setSpecialistUsers(prev => ({
-      ...prev,
+    const nextUsers: Record<string, SpecialistUserConfig> = {
+      ...specialistUsers,
       [clean]: { name: clean, password: '', phone: '', isActive: true },
-    }));
-    setNewUserName('');
+    };
+
+    setSavingUsers(true);
+    setUserSaveMsg('');
     setUserSaveErr('');
+    try {
+      const res = await fetch(getApiUrl('/api/admin/users'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ specialistUsers: nextUsers, specialists: nextList }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setSpecialists(Array.isArray(data.specialists) ? data.specialists : nextList);
+        setSpecialistUsers(data.specialistUsers || nextUsers);
+        setNewUserName('');
+        setUserSaveErr('');
+        setUserSaveMsg(`"${clean}" kullanıcı listesine eklendi ve kaydedildi.`);
+        setTimeout(() => setUserSaveMsg(''), 3500);
+      } else {
+        setUserSaveErr(data.error || 'Yeni kullanıcı kaydedilemedi.');
+      }
+    } catch (_) {
+      setUserSaveErr('Sunucu bağlantı hatası: Yeni kullanıcı kaydedilemedi.');
+    } finally {
+      setSavingUsers(false);
+    }
   };
 
   const handleSaveUsers = async () => {
@@ -122,8 +153,10 @@ export const UsersAndRulesPanel: React.FC<UsersAndRulesPanelProps> = ({
         },
         body: JSON.stringify({ specialistUsers, specialists }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
+        if (Array.isArray(data.specialists)) setSpecialists(data.specialists);
+        if (data.specialistUsers) setSpecialistUsers(data.specialistUsers);
         setUserSaveMsg('Kullanıcı listesi, şifreler ve WhatsApp telefon numaraları kaydedildi.');
         setTimeout(() => setUserSaveMsg(''), 3500);
       } else {
@@ -273,7 +306,8 @@ export const UsersAndRulesPanel: React.FC<UsersAndRulesPanelProps> = ({
           <button
             type="button"
             onClick={handleAddUser}
-            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5"
+            disabled={savingUsers}
+            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5"
           >
             <Plus size={14} /> Yeni Kullanıcı Ekle
           </button>

@@ -129,6 +129,29 @@ async function startServer() {
     }
   }
 
+  const mergeSpecialistLists = (
+    tetkikSpecialists: string[],
+    specialistUsers?: Record<string, any>,
+    savedSpecialists?: string[]
+  ): string[] => {
+    const map = new Map<string, string>()
+    const add = (val: any) => {
+      const clean = String(val || '').replace(/\s+/g, ' ').trim()
+      if (!clean) return
+      const key = normalizeTrText(clean)
+      if (!key || INVALID_PERSONNEL.has(key) || map.has(key)) return
+      map.set(key, clean)
+    }
+    if (Array.isArray(tetkikSpecialists)) tetkikSpecialists.forEach(add)
+    if (Array.isArray(savedSpecialists)) savedSpecialists.forEach(add)
+    if (specialistUsers && typeof specialistUsers === 'object') {
+      Object.entries(specialistUsers).forEach(([k, cfg]) => {
+        add(cfg?.name || k)
+      })
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'tr'))
+  }
+
   const resolveTetkikCompanyInfo = (
     certCompanyName: string,
     tetkikCompanies: Array<{ id: string; name: string; hazardClass: string; assignedSpecialist: string; assignedDoctor: string }>,
@@ -283,9 +306,10 @@ async function startServer() {
   // Giriş ekranı için Sevk'teki temiz İSG Uzmanı isimleri (şifre/telefon bilgisi DÖNDÜRÜLMEZ)
   app.get('/api/auth/specialists', async (req, res) => {
     try {
-      const { specialists } = await fetchTetkikPersonnelAndCompanies()
+      const { specialists: tetkikSpecialists } = await fetchTetkikPersonnelAndCompanies()
       const data = readJsonFile<any>(DATA_FILE, { serverSettings: {} })
       const userConfigs: Record<string, any> = data?.serverSettings?.specialistUsers || {}
+      const specialists = mergeSpecialistLists(tetkikSpecialists, userConfigs, data?.serverSettings?.specialists)
       const hasDefaultPwd = Boolean(String(data?.serverSettings?.defaultUserPassword || '').trim())
 
       const items = specialists.map(name => {
@@ -314,6 +338,7 @@ async function startServer() {
       delete safeSettings.adminPassword
       delete safeSettings.defaultUserPassword
       delete safeSettings.specialistUsers
+      delete safeSettings.specialists
       res.json({
         projects: Array.isArray(data.projects) ? data.projects : [],
         signatures: Array.isArray(data.signatures) ? data.signatures : [],
@@ -363,7 +388,8 @@ async function startServer() {
           ...serverSettings,
           adminPassword: current.serverSettings?.adminPassword,
           defaultUserPassword: current.serverSettings?.defaultUserPassword,
-          specialistUsers: current.serverSettings?.specialistUsers
+          specialistUsers: current.serverSettings?.specialistUsers,
+          specialists: current.serverSettings?.specialists
         }
       }
       writeJsonFile(DATA_FILE, current)
@@ -493,13 +519,15 @@ async function startServer() {
 
   app.get('/api/admin/users', verifyToken, requireAdmin, async (req, res) => {
     try {
-      const { specialists, companies } = await fetchTetkikPersonnelAndCompanies()
+      const { specialists: tetkikSpecialists, companies } = await fetchTetkikPersonnelAndCompanies()
       const data = readJsonFile<any>(DATA_FILE, { serverSettings: {} })
+      const specialistUsers = data?.serverSettings?.specialistUsers || {}
+      const specialists = mergeSpecialistLists(tetkikSpecialists, specialistUsers, data?.serverSettings?.specialists)
       res.json({
         success: true,
         specialists,
         companies,
-        specialistUsers: data?.serverSettings?.specialistUsers || {}
+        specialistUsers
       })
     } catch (e: any) {
       res.status(500).json({ success: false, error: e.message })
@@ -536,23 +564,32 @@ async function startServer() {
         data.serverSettings.specialistUsers = specialistUsers
       }
 
+      const mergedSpecialists = mergeSpecialistLists(
+        Array.isArray(specialists) ? specialists : [],
+        data.serverSettings.specialistUsers,
+        data.serverSettings.specialists
+      )
+      data.serverSettings.specialists = mergedSpecialists
+
       writeJsonFile(DATA_FILE, data)
 
-      // Kullanıcı listesi gönderildiyse Sevk sistemindeki uzman listesini de senkronize et
-      if (Array.isArray(specialists)) {
-        try {
-          await fetch(`${TETKIK_API_URL}/api/internal/specialists`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(3500),
-            body: JSON.stringify({ specialists })
-          })
-        } catch (_) {}
-      }
+      // Kullanıcı listesini Sevk sistemindeki uzman listesiyle de senkronize et
+      let tetkikSynced = false
+      try {
+        const syncRes = await fetch(`${TETKIK_API_URL}/api/internal/specialists`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(3500),
+          body: JSON.stringify({ specialists: mergedSpecialists })
+        })
+        tetkikSynced = syncRes.ok
+      } catch (_) {}
 
       res.json({
         success: true,
-        specialistUsers: data.serverSettings.specialistUsers || {}
+        specialistUsers: data.serverSettings.specialistUsers || {},
+        specialists: mergedSpecialists,
+        tetkikSynced
       })
     } catch (e: any) {
       res.status(500).json({ success: false, error: e.message })
@@ -561,7 +598,13 @@ async function startServer() {
 
   app.get('/api/admin/specialist-assignments', verifyToken, requireAdmin, async (req, res) => {
     try {
-      const { specialists, companies } = await fetchTetkikPersonnelAndCompanies()
+      const { specialists: tetkikSpecialists, companies } = await fetchTetkikPersonnelAndCompanies()
+      const data = readJsonFile<any>(DATA_FILE, { serverSettings: {} })
+      const specialists = mergeSpecialistLists(
+        tetkikSpecialists,
+        data?.serverSettings?.specialistUsers,
+        data?.serverSettings?.specialists
+      )
       res.json({ success: true, specialists, companies })
     } catch (e: any) {
       res.status(500).json({ success: false, error: e.message })
