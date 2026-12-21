@@ -5,6 +5,7 @@ import fs from "fs"
 import crypto from "crypto"
 import jwt from "jsonwebtoken"
 import { exec } from "child_process"
+import { jsPDF } from "jspdf"
 import {
   normalizeTrText,
   getEffectiveValidityRule,
@@ -12,6 +13,52 @@ import {
   calculateCertificateValidity,
   computeValidityStatus
 } from "./services/validityHelper"
+
+// Minimal .env loader (no extra dependency required)
+(() => {
+  try {
+    const envPath = path.join(process.cwd(), '.env')
+    if (!fs.existsSync(envPath)) return
+    const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/)
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#')) continue
+      const eqIdx = line.indexOf('=')
+      if (eqIdx <= 0) continue
+      const k = line.slice(0, eqIdx).trim()
+      const v = line.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '')
+      if (k && process.env[k] === undefined) {
+        process.env[k] = v
+      }
+    }
+  } catch (_) {}
+})()
+
+const getInternalHeaders = (extra: Record<string, string> = {}): Record<string, string> => {
+  const key = process.env.INTERNAL_API_KEY ? String(process.env.INTERNAL_API_KEY).trim() : ''
+  return {
+    ...extra,
+    ...(key ? { 'X-Internal-Api-Key': key } : {})
+  }
+}
+
+const requireInternalAccess = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const remoteIp = String(req.socket?.remoteAddress || '')
+  const isLocal = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1'
+  if (!isLocal || req.headers['x-forwarded-for']) {
+    return res.status(403).json({ success: false, error: 'Yalnızca yerel servis erişimi.' })
+  }
+  const expectedKey = process.env.INTERNAL_API_KEY ? String(process.env.INTERNAL_API_KEY).trim() : ''
+  if (expectedKey) {
+    const providedKey = String(req.headers['x-internal-api-key'] || '').trim()
+    const a = Buffer.from(providedKey)
+    const b = Buffer.from(expectedKey)
+    if (!providedKey || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ success: false, error: 'Geçersiz veya eksik X-Internal-Api-Key.' })
+    }
+  }
+  next()
+}
 
 const JWT_SECRET = "procertify-super-secret-key-2024-static"
 
@@ -87,7 +134,10 @@ async function startServer() {
     companies: Array<{ id: string; name: string; hazardClass: string; assignedSpecialist: string; assignedDoctor: string; isPassive?: boolean }>
   }> => {
     try {
-      const resp = await fetch(`${TETKIK_API_URL}/api/internal/personnel`, { signal: AbortSignal.timeout(3500) })
+      const resp = await fetch(`${TETKIK_API_URL}/api/internal/personnel`, {
+        headers: getInternalHeaders(),
+        signal: AbortSignal.timeout(3500)
+      })
       if (resp.ok) {
         const json: any = await resp.json()
         return {
@@ -452,7 +502,7 @@ async function startServer() {
         try {
           const waRes = await fetch(`${FATURA_API_URL}/api/whatsapp/send-external`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
             signal: AbortSignal.timeout(10000),
             body: JSON.stringify({
               system: 'sertifika_otp',
@@ -578,7 +628,7 @@ async function startServer() {
       try {
         const syncRes = await fetch(`${TETKIK_API_URL}/api/internal/specialists`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
           signal: AbortSignal.timeout(3500),
           body: JSON.stringify({ specialists: mergedSpecialists })
         })
@@ -616,7 +666,7 @@ async function startServer() {
       const { companyIds, companyNames, specialistName } = req.body || {}
       const r = await fetch(`${TETKIK_API_URL}/api/internal/assign-specialist`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(4500),
         body: JSON.stringify({ companyIds, companyNames, specialistName })
       })
@@ -635,7 +685,7 @@ async function startServer() {
       const { fileBase64, fileName, csvText } = req.body || {}
       const r = await fetch(`${TETKIK_API_URL}/api/internal/import-isgkatip`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(20000),
         body: JSON.stringify({ fileBase64, fileName, csvText })
       })
@@ -991,6 +1041,7 @@ async function startServer() {
     try {
       try {
         const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-queue`, {
+          headers: getInternalHeaders(),
           signal: AbortSignal.timeout(4000)
         })
         if (resp.ok) {
@@ -1017,7 +1068,7 @@ async function startServer() {
       }
       const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-complete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(5000),
         body: JSON.stringify({ referralId, tcNo, serialNos })
       })
@@ -1049,7 +1100,10 @@ async function startServer() {
       // Tetkik'teki benzersiz firma isimlerini canlı kuyruktan çek
       let queue: any[] = []
       try {
-        const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-queue`, { signal: AbortSignal.timeout(4000) })
+        const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-queue`, {
+          headers: getInternalHeaders(),
+          signal: AbortSignal.timeout(4000)
+        })
         if (resp.ok) {
           const j = await resp.json()
           if (Array.isArray(j.queue)) queue = j.queue
@@ -1112,13 +1166,8 @@ async function startServer() {
     }
   })
 
-  // Dahili Köprü: Fatura Sisteminden Tek Merkezli Firma Ekleme/Güncelleme (Yalnızca Localhost)
-  app.post('/api/internal/firm-sync', (req, res) => {
-    const remoteIp = String(req.socket?.remoteAddress || '')
-    const isLocal = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1'
-    if (!isLocal || req.headers['x-forwarded-for']) {
-      return res.status(403).json({ error: 'Yalnızca yerel servis erişimi.' })
-    }
+  // Dahili Köprü: Fatura Sisteminden Tek Merkezli Firma Ekleme/Güncelleme (Localhost + X-Internal-Api-Key)
+  app.post('/api/internal/firm-sync', requireInternalAccess, (req, res) => {
     try {
       const { id, name, shortName, oldName } = req.body || {}
       const cleanName = String(name || '').trim()
@@ -1172,6 +1221,198 @@ async function startServer() {
       res.json({ success: true, action: actionLabel, name: cleanName, shortName: finalShort })
     } catch (e: any) {
       res.status(500).json({ error: e.message })
+    }
+  })
+
+  // Dahili Köprü: CRM & Müşteri Portalı için Sertifika Listesi, Görsel ve PDF İndirme (Localhost + X-Internal-Api-Key)
+  const buildCertTargetNameSet = (req: express.Request, mappings: Record<string, string>) => {
+    const set = new Set<string>()
+    const addNorm = (val?: string) => {
+      const n = normalizeTrText(String(val || '').trim())
+      if (n) set.add(n)
+    }
+    addNorm(String(req.query.companyName || ''))
+    addNorm(String(req.query.tetkikCompanyName || ''))
+    const extra = String(req.query.companyNames || '')
+    if (extra) extra.split('|').forEach(addNorm)
+
+    // Mapping üzerinden ters/düz eşleşmeleri ekle
+    if (set.size > 0 && mappings && typeof mappings === 'object') {
+      for (const [k, v] of Object.entries(mappings)) {
+        const nk = normalizeTrText(k)
+        const nv = normalizeTrText(String(v || ''))
+        if (set.has(nk) && nv) set.add(nv)
+        if (set.has(nv) && nk) set.add(nk)
+      }
+    }
+    return set
+  }
+
+  const findCertImagePath = (serialNo: string): { filePath: string; ext: 'jpg' | 'png' } | null => {
+    const safeSerial = String(serialNo || '').replace(/[^a-zA-Z0-9_\-]/g, '')
+    if (!safeSerial) return null
+    const jpgPath = path.join(CERTS_DIR, `${safeSerial}.jpg`)
+    if (fs.existsSync(jpgPath)) return { filePath: jpgPath, ext: 'jpg' }
+    const pngPath = path.join(CERTS_DIR, `${safeSerial}.png`)
+    if (fs.existsSync(pngPath)) return { filePath: pngPath, ext: 'png' }
+    return null
+  }
+
+  const parseImageDimensions = (buf: Buffer, ext: 'jpg' | 'png'): { width: number; height: number } => {
+    try {
+      if (ext === 'png' && buf.length >= 24) {
+        return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+      }
+      if (ext === 'jpg') {
+        let offset = 2
+        while (offset < buf.length) {
+          const marker = buf.readUInt16BE(offset)
+          offset += 2
+          if (marker >= 0xFFC0 && marker <= 0xFFC3) {
+            return { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) }
+          }
+          const len = buf.readUInt16BE(offset)
+          offset += len
+        }
+      }
+    } catch (_) {}
+    return { width: 1123, height: 794 }
+  }
+
+  app.get('/api/internal/certificates', requireInternalAccess, async (req, res) => {
+    try {
+      await ensureExistingCertsEnriched(false)
+      const allFlag = String(req.query.all || '') === '1'
+      const certs = readJsonFile<Record<string, any>>(CERT_FILE, {})
+      const data = readJsonFile<any>(DATA_FILE, { projects: [], tetkikCompanyMappings: {} })
+      const projectsList = Array.isArray(data.projects) ? data.projects : []
+      const mappings = data.tetkikCompanyMappings || {}
+      const { companies: tetkikCompanies } = await fetchTetkikPersonnelAndCompanies()
+      const targetNames = buildCertTargetNameSet(req, mappings)
+
+      if (!allFlag && targetNames.size === 0) {
+        return res.status(400).json({ success: false, error: 'companyName veya all=1 parametresi gereklidir.' })
+      }
+
+      const items: any[] = []
+      for (const rec of Object.values(certs)) {
+        if (!rec || !rec.serialNo) continue
+        const companyName = extractCertCompanyName(rec)
+        const tetkikComp = resolveTetkikCompanyInfo(companyName, tetkikCompanies, mappings)
+
+        if (!allFlag) {
+          const certNorm = normalizeTrText(companyName)
+          const tetkikNorm = normalizeTrText(tetkikComp?.name || '')
+          const matched = (certNorm && targetNames.has(certNorm)) || (tetkikNorm && targetNames.has(tetkikNorm))
+          if (!matched) continue
+        }
+
+        const emp = extractCertEmployeeFields(rec)
+        const enriched = rec.validUntil === undefined
+          ? computeEnrichedValidityFields(rec, projectsList, tetkikCompanies, mappings)
+          : null
+
+        const validUntil = rec.validUntil !== undefined ? rec.validUntil : enriched?.validUntil || null
+        const validUntilDisplay = rec.validUntilDisplay !== undefined ? rec.validUntilDisplay : enriched?.validUntilDisplay || null
+        const validityYears = rec.validityYears !== undefined ? rec.validityYears : enriched?.validityYears || null
+        const issueDateDisplay = rec.issueDateDisplay || enriched?.issueDateDisplay || ''
+        const hazardClass = tetkikComp?.hazardClass || rec.hazardClass || enriched?.hazardClassUsed || ''
+        const { status, daysRemaining } = computeValidityStatus(validUntil)
+        const hasImage = Boolean(findCertImagePath(rec.serialNo))
+
+        items.push({
+          serialNo: rec.serialNo,
+          fullName: emp.fullName,
+          tcNo: emp.tcNo,
+          company: companyName || '-',
+          tetkikCompanyName: tetkikComp?.name || '',
+          currentSpecialist: tetkikComp?.assignedSpecialist || '',
+          hazardClass: hazardClass || '-',
+          projects: Array.isArray(rec.projects) ? rec.projects : [],
+          issueDate: rec.issueDate || enriched?.issueDate || rec.date || '',
+          issueDateDisplay,
+          validUntil,
+          validUntilDisplay,
+          validityYears,
+          status,
+          daysRemaining,
+          hasImage
+        })
+      }
+
+      items.sort((a, b) => {
+        const da = a.daysRemaining === null ? 999999 : a.daysRemaining
+        const db = b.daysRemaining === null ? 999999 : b.daysRemaining
+        return da - db
+      })
+
+      res.json({ success: true, items, count: items.length })
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e.message || 'Sertifikalar alınamadı.' })
+    }
+  })
+
+  const verifyCertCompanyOwnership = async (serialNo: string, req: express.Request) => {
+    const skipCheck = String(req.query.skipCompanyCheck || '') === '1'
+    const certs = readJsonFile<Record<string, any>>(CERT_FILE, {})
+    const rec = certs[serialNo]
+    if (!rec) return { ok: false, status: 404, error: 'Sertifika kaydı bulunamadı.' }
+    if (skipCheck) return { ok: true, rec }
+    const data = readJsonFile<any>(DATA_FILE, { tetkikCompanyMappings: {} })
+    const mappings = data.tetkikCompanyMappings || {}
+    const targetNames = buildCertTargetNameSet(req, mappings)
+    if (targetNames.size === 0) return { ok: false, status: 403, error: 'Firma doğrulaması için companyName gereklidir.' }
+    const { companies: tetkikCompanies } = await fetchTetkikPersonnelAndCompanies()
+    const companyName = extractCertCompanyName(rec)
+    const tetkikComp = resolveTetkikCompanyInfo(companyName, tetkikCompanies, mappings)
+    const certNorm = normalizeTrText(companyName)
+    const tetkikNorm = normalizeTrText(tetkikComp?.name || '')
+    const matched = (certNorm && targetNames.has(certNorm)) || (tetkikNorm && targetNames.has(tetkikNorm))
+    if (!matched) return { ok: false, status: 403, error: 'Bu sertifika firmanıza ait değildir.' }
+    return { ok: true, rec }
+  }
+
+  app.get('/api/internal/certificates/:serialNo/image', requireInternalAccess, async (req, res) => {
+    try {
+      const safeSerial = String(req.params.serialNo || '').replace(/[^a-zA-Z0-9_\-]/g, '')
+      const check = await verifyCertCompanyOwnership(safeSerial, req)
+      if (!check.ok) return res.status(check.status || 403).json({ success: false, error: check.error })
+      const img = findCertImagePath(safeSerial)
+      if (!img) return res.status(404).json({ success: false, error: 'Sertifika görseli bulunamadı.' })
+      res.setHeader('Content-Type', img.ext === 'png' ? 'image/png' : 'image/jpeg')
+      res.sendFile(img.filePath)
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e.message || 'Görsel okunamadı.' })
+    }
+  })
+
+  app.get('/api/internal/certificates/:serialNo/pdf', requireInternalAccess, async (req, res) => {
+    try {
+      const safeSerial = String(req.params.serialNo || '').replace(/[^a-zA-Z0-9_\-]/g, '')
+      const check = await verifyCertCompanyOwnership(safeSerial, req)
+      if (!check.ok) return res.status(check.status || 403).json({ success: false, error: check.error })
+      const img = findCertImagePath(safeSerial)
+      if (!img) return res.status(404).json({ success: false, error: 'Sertifika görseli bulunamadı.' })
+
+      const imgBuffer = fs.readFileSync(img.filePath)
+      const dims = parseImageDimensions(imgBuffer, img.ext)
+      const orientation = dims.width >= dims.height ? 'landscape' : 'portrait'
+      const pdf = new jsPDF({
+        orientation,
+        unit: 'px',
+        format: [dims.width, dims.height],
+        hotfixes: ['px_scaling']
+      })
+      const mimeType = img.ext === 'png' ? 'PNG' : 'JPEG'
+      const dataUrl = `data:image/${img.ext === 'png' ? 'png' : 'jpeg'};base64,${imgBuffer.toString('base64')}`
+      pdf.addImage(dataUrl, mimeType, 0, 0, dims.width, dims.height)
+      const pdfBuffer = Buffer.from(pdf.output('arraybuffer'))
+
+      res.setHeader('Content-Type', 'application/pdf')
+      res.setHeader('Content-Disposition', `attachment; filename="${safeSerial}.pdf"`)
+      res.send(pdfBuffer)
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e.message || 'PDF oluşturulamadı.' })
     }
   })
 
