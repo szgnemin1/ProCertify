@@ -444,6 +444,21 @@ export const TetkikQueueModal: React.FC<TetkikQueueModalProps> = ({
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${meta.badgeClass}`}>
                             {meta.label}
                           </span>
+                          {isDone && (
+                            item.doctorApproved ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-teal-500/15 text-teal-300 border-teal-500/35">
+                                Doktor Onaylı
+                              </span>
+                            ) : (item.hasPdf || item.examStatus === 'COMPLETED') ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/35">
+                                Doktor İmza Bekliyor
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-slate-700/70 text-slate-300 border-slate-600">
+                                Tetkik Bekliyor
+                              </span>
+                            )
+                          )}
                           {item.hazardClass && (
                             <span className="text-[10px] bg-slate-800 text-amber-300 px-2 py-0.5 rounded border border-slate-700">
                               {item.hazardClass}

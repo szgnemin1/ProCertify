@@ -502,8 +502,46 @@ const App = () => {
     return () => clearInterval(timer);
   }, [authSession?.token]);
 
-  const markActiveQueueCompleted = async (serialNos: string[] = []) => {
-    if (!activeQueueItem) return;
+  const findMatchingQueueItemByFillValues = (): TetkikQueueItem | null => {
+    for (const [k, v] of Object.entries(fillValues)) {
+      if (typeof v !== 'string') continue;
+      const lk = k.toLowerCase();
+      if (lk.includes('tc') || lk.includes('kimlik') || lk.includes('tckn')) {
+        const digits = v.replace(/\D/g, '');
+        if (digits.length === 11) {
+          const hit = tetkikQueue.find(q => !q.certificateCompleted && String(q.tcNo || '').replace(/\D/g, '') === digits);
+          if (hit) return hit;
+        }
+      }
+    }
+    for (const v of Object.values(fillValues)) {
+      if (typeof v !== 'string') continue;
+      const digits = v.replace(/\D/g, '');
+      if (digits.length === 11 && /^\d{11}$/.test(v.trim())) {
+        const hit = tetkikQueue.find(q => !q.certificateCompleted && String(q.tcNo || '').replace(/\D/g, '') === digits);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const markActiveQueueCompleted = async (serialNos: string[] = [], fallbackItem?: TetkikQueueItem | null) => {
+    const target = fallbackItem || activeQueueItem;
+    if (!target) return;
+    const nowIso = new Date().toISOString();
+    // Önce UI'da optimistik olarak Tamamlandı statüsüne geçir
+    setTetkikQueue(prev =>
+      prev.map(q =>
+        q.referralId === target.referralId
+          ? {
+              ...q,
+              certificateCompleted: true,
+              certificateCompletedAt: nowIso,
+              queueStatus: 'COMPLETED'
+            }
+          : q
+      )
+    );
     try {
       const tk = authSession?.token || localStorage.getItem('vps_session_token');
       const resp = await fetch(getApiUrl('/api/tetkik-queue/complete'), {
@@ -513,17 +551,22 @@ const App = () => {
           ...(tk ? { Authorization: `Bearer ${tk}` } : {})
         },
         body: JSON.stringify({
-          referralId: activeQueueItem.referralId,
-          tcNo: activeQueueItem.tcNo,
+          referralId: target.referralId,
+          tcNo: target.tcNo,
           serialNos
         })
       });
-      if (resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.success !== false) {
         setActiveQueueItem(null);
-        loadTetkikQueue();
+        await loadTetkikQueue();
+      } else {
+        console.error('Tetkik queue complete failed:', resp.status, data);
+        alert(`⚠️ Sertifika oluşturuldu ancak sevk listesinde "Tamamlandı" olarak işaretlenemedi: ${data.error || resp.status}`);
       }
     } catch (e) {
       console.error('Tetkik queue complete error:', e);
+      alert('⚠️ Sertifika oluşturuldu ancak sevk sunucusuna ulaşılamadı. Liste birazdan yenilenecektir.');
     }
   };
 
@@ -2297,11 +2340,13 @@ const App = () => {
                 subject: 'OSGB Eğitim Sertifikası'
             });
 
+            const issuedSerialNos: string[] = [];
             for (let i = 0; i < targetProjects.length; i++) {
                 const proj = targetProjects[i];
                 
                 const baseSerial = Math.floor(10000000 + Math.random() * 90000000).toString();
                 const serialNo = `PRC-${baseSerial}`;
+                issuedSerialNos.push(serialNo);
                 const activeValues = { ...fillValues, 'seri no': serialNo, 'seri numarasi': serialNo, 'sertifika no': serialNo };
 
                 const certImage = await renderProjectToPDF(pdf, proj, i === 0, activeValues);
@@ -2326,6 +2371,7 @@ const App = () => {
                         headers,
                         body: JSON.stringify({
                             serialNo,
+                            referralId: activeQueueItem?.referralId || undefined,
                             company: companyVal,
                             fields: getVerificationPayload(activeValues),
                             projects: [proj.name],
@@ -2344,23 +2390,26 @@ const App = () => {
                     await new Promise(r => setTimeout(r, 0));
                 }
             }
-            
+
+            const matchedQueueItem = activeQueueItem || findMatchingQueueItemByFillValues();
+            if (matchedQueueItem) {
+                await markActiveQueueCompleted(issuedSerialNos, matchedQueueItem);
+            }
             const pdfBlob = pdf.output('blob');
             await downloadFile(pdfBlob, exportFilename, 'application/pdf', fileHandle, true);
-            if (activeQueueItem) {
-                await markActiveQueueCompleted([]);
-            }
             loadValidityCount();
 
         } else {
             const zip = new JSZip();
             let savedCount = 0;
             const usedNames = new Set<string>();
+            const issuedSerialNos: string[] = [];
 
             for (const proj of targetProjects) {
                 // Generate unique Serial Number for this certificate
                 const baseSerial = Math.floor(10000000 + Math.random() * 90000000).toString();
                 const serialNo = `PRC-${baseSerial}`;
+                issuedSerialNos.push(serialNo);
                 const activeValues = { ...fillValues, 'seri no': serialNo, 'seri numarasi': serialNo, 'sertifika no': serialNo };
 
                 // Create a fresh instance for each file to keep memory low
@@ -2398,6 +2447,7 @@ const App = () => {
                         headers,
                         body: JSON.stringify({
                             serialNo,
+                            referralId: activeQueueItem?.referralId || undefined,
                             company: companyVal,
                             fields: getVerificationPayload(activeValues),
                             projects: [proj.name],
@@ -2435,12 +2485,13 @@ const App = () => {
                 await new Promise(r => setTimeout(r, 0));
             }
 
+            const matchedQueueItem = activeQueueItem || findMatchingQueueItemByFillValues();
+            if (matchedQueueItem) {
+                await markActiveQueueCompleted(issuedSerialNos, matchedQueueItem);
+            }
             setProgress(99); // Generating zip
             const zipBlob = await zip.generateAsync({ type: 'blob' });
             await downloadFile(zipBlob, exportFilename, 'application/zip', fileHandle, true);
-            if (activeQueueItem) {
-                await markActiveQueueCompleted([]);
-            }
             loadValidityCount();
 
             alert(`${savedCount} adet dosya başarıyla ZIP olarak indirildi!`);

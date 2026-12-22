@@ -827,6 +827,28 @@ async function startServer() {
         processOne(records)
       }
       writeJsonFile(CERT_FILE, certs)
+
+      // Üretilen sertifika bir sevk kaydına aitse (hangi statüde olursa olsun) otomatik "Tamamlandı" olarak işaretle
+      const issuedArr = Array.isArray(records) ? records : (records && records.serialNo ? [records] : [])
+      const groupedByTarget = new Map<string, { referralId?: string; tcNo?: string; serialNos: string[] }>()
+      for (const rec of issuedArr) {
+        if (!rec || !rec.serialNo) continue
+        const refId = typeof rec.referralId === 'string' && rec.referralId.trim() ? rec.referralId.trim() : undefined
+        const tcVal = extractCertTcNo(rec)
+        if (!refId && !tcVal) continue
+        const key = refId ? `id:${refId}` : `tc:${tcVal}`
+        const existing = groupedByTarget.get(key) || { referralId: refId, tcNo: tcVal, serialNos: [] }
+        existing.serialNos.push(String(rec.serialNo))
+        groupedByTarget.set(key, existing)
+      }
+      for (const entry of groupedByTarget.values()) {
+        try {
+          await markTetkikReferralCompleted(entry)
+        } catch (err) {
+          console.error('Auto queue complete on /api/issue failed:', err)
+        }
+      }
+
       res.json({ success: true, validitySummary })
     } catch (e) {
       console.error(e)
@@ -978,7 +1000,7 @@ async function startServer() {
 
   // --- TETKİK (SEVK) SİSTEMİ BEKLEME LİSTESİ ENTEGRASYONU ---
 
-  const loadTetkikQueueFromFileFallback = () => {
+  const resolveTetkikGlobalDataPath = (): string | null => {
     const candidatePaths = [
       process.env.TETKIK_DATA_PATH,
       path.join(process.cwd(), '..', 'osgb-fatura-takip-main', 'osgb-tetkik-takip', 'global_data.json'),
@@ -987,9 +1009,94 @@ async function startServer() {
       'C:\\osgb-tetkik\\global_data.json'
     ].filter(Boolean) as string[]
 
-    const found = candidatePaths.find(p => {
+    return candidatePaths.find(p => {
       try { return fs.existsSync(p) } catch (_) { return false }
-    })
+    }) || null
+  }
+
+  const extractCertTcNo = (rec: any): string => {
+    const fields = rec?.fields && typeof rec.fields === 'object' ? rec.fields : {}
+    // Önce TC/Kimlik anahtarlı alanlara bak
+    for (const [k, v] of Object.entries(fields)) {
+      if (typeof v !== 'string') continue
+      const lk = normalizeTrText(k)
+      if (lk.includes('tc') || lk.includes('kimlik') || lk.includes('tckn')) {
+        const digits = v.replace(/\D/g, '')
+        if (digits.length === 11) return digits
+      }
+    }
+    // Sonra herhangi bir 11 haneli alan değeri
+    for (const v of Object.values(fields)) {
+      if (typeof v !== 'string') continue
+      const digits = v.replace(/\D/g, '')
+      if (digits.length === 11 && /^\d{11}$/.test(v.trim())) return digits
+    }
+    return ''
+  }
+
+  const markTetkikReferralCompleted = async ({
+    referralId,
+    tcNo,
+    serialNos = []
+  }: {
+    referralId?: string
+    tcNo?: string
+    serialNos?: string[]
+  }): Promise<{ ok: boolean; status?: number; source?: string; referralId?: string; queueStatus?: string; error?: string }> => {
+    if (!referralId && !tcNo) {
+      return { ok: false, status: 400, error: 'referralId veya tcNo gereklidir.' }
+    }
+
+    // 1. Önce Tetkik HTTP köprüsünü dene
+    try {
+      const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-complete`, {
+        method: 'POST',
+        headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
+        signal: AbortSignal.timeout(5000),
+        body: JSON.stringify({ referralId, tcNo, serialNos })
+      })
+      const data = await resp.json().catch(() => ({}))
+      if (resp.ok) {
+        return { ok: true, status: 200, source: 'http', ...data }
+      }
+      if (resp.status === 404) {
+        return { ok: false, status: 404, error: data.error || 'Eşleşen sevk kaydı bulunamadı.' }
+      }
+    } catch (_) {}
+
+    // 2. HTTP ulaşılamaz/hatalı ise doğrudan diskten global_data.json güncelle
+    const foundPath = resolveTetkikGlobalDataPath()
+    if (!foundPath) {
+      return { ok: false, status: 500, error: 'Tetkik sunucusuna ve veri dosyasına ulaşılamadı.' }
+    }
+    const raw = readJsonFile<any>(foundPath, { referrals: [] })
+    const referrals = Array.isArray(raw.referrals) ? raw.referrals : []
+    let target: any = null
+    if (referralId) {
+      target = referrals.find((r: any) => r && r.id === referralId)
+    }
+    if (!target && tcNo) {
+      const cleanTc = String(tcNo).replace(/\D/g, '')
+      target = referrals
+        .filter((r: any) => r && !r.isExternalRecord && r.status !== 'CANCELLED' && String(r.employee?.tcNo || '').replace(/\D/g, '') === cleanTc)
+        .sort((a: any, b: any) => new Date(b.referralDate || 0).getTime() - new Date(a.referralDate || 0).getTime())[0]
+    }
+    if (!target) {
+      return { ok: false, status: 404, error: 'Eşleşen sevk kaydı bulunamadı.' }
+    }
+
+    target.certificateCompleted = true
+    target.certificateCompletedAt = new Date().toISOString()
+    if (Array.isArray(serialNos) && serialNos.length > 0) {
+      const existing = Array.isArray(target.certificateSerialNos) ? target.certificateSerialNos : []
+      target.certificateSerialNos = Array.from(new Set([...existing, ...serialNos]))
+    }
+    writeJsonFile(foundPath, raw)
+    return { ok: true, status: 200, source: 'file', referralId: target.id, queueStatus: 'COMPLETED' }
+  }
+
+  const loadTetkikQueueFromFileFallback = () => {
+    const found = resolveTetkikGlobalDataPath()
     if (!found) return null
     const raw = readJsonFile<any>(found, { referrals: [], companies: [] })
     const companies = Array.isArray(raw.companies) ? raw.companies : []
@@ -1063,20 +1170,11 @@ async function startServer() {
   app.post('/api/tetkik-queue/complete', verifyToken, async (req, res) => {
     try {
       const { referralId, tcNo, serialNos } = req.body || {}
-      if (!referralId && !tcNo) {
-        return res.status(400).json({ error: 'referralId veya tcNo gereklidir.' })
+      const result = await markTetkikReferralCompleted({ referralId, tcNo, serialNos })
+      if (!result.ok) {
+        return res.status(result.status || 500).json({ success: false, error: result.error || 'Tetkik sistemi güncellenemedi.' })
       }
-      const resp = await fetch(`${TETKIK_API_URL}/api/internal/certificate-complete`, {
-        method: 'POST',
-        headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
-        signal: AbortSignal.timeout(5000),
-        body: JSON.stringify({ referralId, tcNo, serialNos })
-      })
-      const data = await resp.json().catch(() => ({}))
-      if (!resp.ok) {
-        return res.status(resp.status).json({ success: false, error: data.error || 'Tetkik sistemi güncellenemedi.' })
-      }
-      res.json({ success: true, ...data })
+      res.json({ success: true, source: result.source, referralId: result.referralId, queueStatus: result.queueStatus || 'COMPLETED' })
     } catch (e: any) {
       console.error('Tetkik queue complete proxy error:', e)
       res.status(500).json({ success: false, error: 'Tetkik sunucusuna ulaşılamadı.' })
