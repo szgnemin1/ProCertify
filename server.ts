@@ -780,7 +780,14 @@ async function startServer() {
           record.validityYears = enriched.validityYears
           record.hazardClass = enriched.hazardClassUsed
         }
-        res.json(record)
+        const resolvedCompany = extractCertCompanyName(record) || ''
+        res.json({
+          serialNo: record.serialNo,
+          company: resolvedCompany,
+          validUntil: record.validUntil || null,
+          validUntilDisplay: record.validUntilDisplay || null,
+          validityYears: record.validityYears ?? null
+        })
       } else {
         res.status(404).json({ error: "Certificate not found" })
       }
